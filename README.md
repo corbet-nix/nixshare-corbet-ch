@@ -52,7 +52,7 @@ is wedged and reach for `sudo umount -f -l` themselves.
 
 ```nix
 # configuration.nix
-services.nixshare = {
+nixshare = {
   enable = true;
 
   # Optional: wire force-unmount alerts through nixpush. Requires
@@ -169,9 +169,87 @@ from `/etc/nixshare/watchdog.json`, the one JSON file `modules/core.nix`
 renders. That file is the entire interface between Nix and the watchdog
 script, the same shape as nixnet's own `/etc/nixnet/config.json` contract.
 
+## How the health monitor works
+
+The watchdog above catches a mount that never **establishes**. There is a
+second failure mode it structurally cannot see: a mount that established
+perfectly, is `active`, whose files read back correctly — and where every
+RPC takes seconds. systemd sees nothing wrong, so no unit ever leaves
+`active` and no watchdog fires. The session is unusable anyway.
+
+Measured on a real client during the incident this was written for:
+
+| operation | on the client | same op server-side |
+|---|---|---|
+| one `stat()` | **3263 ms** | 0.075 ms |
+| one `touch()` | **1947 ms** | — |
+| 200 small creates | **382 s** | 15 ms |
+
+…while `ping` to the server was 3.4 ms, and `nfsstat -rc` showed
+**retrans=1 out of 5,075,060 calls**. Nothing was retrying or failing; every
+RPC simply stalled before it went out. The kernel's only complaint was
+`SUNRPC: reached max allowed number (1) did not add transport to server`.
+The trigger was a metadata storm against the mount (a recursive `chown` over
+a git object store — ~10⁵ failing per-file operations). It never recovered
+on its own.
+
+`nixshare.health` probes each **already-established** mount on a
+timer, and escalates only on a sustained stall:
+
+1. **Probe** — one `stat()` per mounted share, hard-bounded by
+   `probeTimeoutSec`. Slower than `degradedLatencyMs` counts as degraded.
+2. **Hysteresis** — `consecutiveFailures` bad ticks in a row before acting.
+   A big copy, a cold cache or a scrub on the server produces one slow tick,
+   never a sustained one; the client wedge never clears on its own, so
+   waiting costs nothing.
+3. **The gate** — is the server actually reachable on its own port (2049 /
+   445)? A dead server and a wedged client look identical from the
+   mountpoint. If the server is down this **alerts and stops**: tearing down
+   mounts would achieve nothing except fighting the automount that is trying
+   to re-establish them.
+4. **Cure**, bounded by `recovery`:
+   `alert` → report only · `remount` → restart that peer's mount units ·
+   `reset-client` → if a remount did not help, rebuild the shared NFS client.
+
+### Why recovery is grouped by peer, not by share
+
+This is the part that is worth knowing, because the obvious fix does not
+work. NFS keeps **one `nfs_client` per server**, shared by every mount of
+that server (`/proc/fs/nfsfs/servers`, `USE` column). Unmounting a single
+mountpoint leaves that refcount non-zero, so the remount reattaches to the
+*same wedged client* and nothing changes — confirmed by hand during the
+incident, twice.
+
+The client is destroyed only when **every** mount of that server is gone
+**and** the fscache cookies pinning it are released. So `reset-client` stops
+all of the peer's mounts and automounts, stops `cachefilesd`, unloads the
+`cachefiles` module, then brings it all back. That is why the config is
+rendered as peer groups rather than a flat share list: a per-share view
+makes the only effective cure unexpressible.
+
+`reset-client` only ever runs for `protocol = "nfs"`, only after a plain
+remount has already been tried and failed, and never when the server is
+unreachable. `cooldownSec` bounds how often it may run, so a cure that
+does not help degrades into an alert rather than a teardown loop.
+
+**This has a hard prerequisite, and the monitor checks it for you.** Because
+the client is shared per server, `reset-client` can only destroy it if
+*every* live mount of that server goes down together. Any mount nixshare
+does not know about — a different export of the same server, a hand-rolled
+`systemd.mount`, an `/etc/fstab` line — holds the refcount above zero, and
+the reset becomes a silent no-op that reports success and changes nothing.
+Before tearing anything down the monitor lists the mounts of that server it
+is *not* covering and says so, and if the cure then fails it names them as
+the likely cause. Declare them as shares of the same `peer` (they need no
+other change) and recovery works.
+
+On one real box, seven mounts of the same server — including a completely
+different export — all shared a single `nfs_client`; declaring only one of
+them would have made recovery impossible while looking like it ran.
+
 ## Options
 
-`services.nixshare.*` (core — [modules/core.nix](modules/core.nix)):
+`nixshare.*` (core — [modules/core.nix](modules/core.nix)):
 
 - `enable` — turn nixshare on: renders `/etc/nixshare/watchdog.json` and
   starts the watchdog timer.
@@ -204,7 +282,7 @@ script, the same shape as nixnet's own `/etc/nixnet/config.json` contract.
   message to and runs on every force-unmount; intended to be filled from
   nixpush's `mkSendCommand` (see Quickstart), not a hard dependency.
 
-`services.nixshare.providers.*` — internal registry, set by provider
+`nixshare.providers.*` — internal registry, set by provider
 modules, not meant to be set directly.
 
 `modules/providers/nfs.nix` — recognized `cacheSettings` keys: `nfsvers`
@@ -244,7 +322,7 @@ imports = [
   inputs.nixshare.systemManagerModules.core
   inputs.nixshare.systemManagerModules.nfs-provider
 ];
-services.nixshare.enable = true;
+nixshare.enable = true;
 # ... same options as above
 ```
 
@@ -293,11 +371,11 @@ same privilege level any ordinary `fstab`-driven mount runs at.
 ## Server-side exports
 
 `nixosModules.nfs-server-provider` / `.cifs-server-provider`
-(`services.nixshare.server.nfs` / `.cifs`) export a ZFS `sharenfs`/
+(`nixshare.server.nfs` / `.cifs`) export a ZFS `sharenfs`/
 `sharesmb`-carried tree matrix — kernel NFSv4 (idmapd Domain, firewall
 scoping, a reconcile oneshot) and Samba (usershares, wsdd/avahi
 discovery, the same reconcile pattern). Deliberately **not** the fancier
-unified `services.nixshare.exports.<name>` schema once speculated here as
+unified `nixshare.exports.<name>` schema once speculated here as
 the "natural v2 shape" — these two providers are a direct relocation of a
 real, already-running production module, kept close to its original
 shape rather than redesigned, so a unified unmount/export schema
@@ -306,6 +384,57 @@ remains a possible future refinement, not something either provider
 commits to today. nixosModules-only: `services.nfs.server`/
 `services.samba`/`services.avahi`/`services.samba-wsdd` have no
 system-manager equivalent.
+
+### The whole path, server to client — read this before reasoning about coverage
+
+The two halves compose into one chain, and the middle of it is not obvious
+from either end. Written out once, explicitly, because reasoning from the
+usual NFS assumptions gets it wrong:
+
+```
+  Nix declares          nixshare.server.nfs.sharenfs = { "pool/tree" = "rw=…,crossmnt"; … }
+        │
+        ▼
+  reconcile oneshot     zfs set sharenfs=<value> pool/tree   →   zfs share -a
+        │
+        ▼
+  ZFS owns the table    /etc/exports.d/zfs.exports        ← the ONLY writer
+                        /etc/exports stays EMPTY          ← by design, not omission
+        │
+        ▼
+  inheritance fans out  a handful of property sets become hundreds of exports,
+                        because child datasets inherit sharenfs from their parent
+        │
+        ▼
+  client mounts a share nixshare.shares.<name> → one .mount/.automount unit
+        │
+        ▼
+  crossmnt does the rest the kernel SYNTHESIZES a new mount the first time any
+                        process walks into a child dataset. No unit, no
+                        FragmentPath, nothing declares it — and nothing can.
+```
+
+Three consequences that repeatedly mislead people (and did mislead this
+project's own tooling until it was fixed):
+
+1. **There is no `/etc/exports` to reconcile against, and that is correct.**
+   The pool carries the shares as properties; the definition is the asset.
+   Looking for a split between Nix and ZFS here finds nothing, because Nix
+   *sets the ZFS property* — it does not compete with it.
+
+2. **A client will have far more mounts of a server than it declares shares,
+   and the number grows as the tree is browsed.** One real client went from
+   7 to 53 to 124 live mounts of a single server within hours, against 9
+   declared shares. This is normal, healthy `crossmnt` behaviour — not drift,
+   not misconfiguration, and not something to "fix" by declaring more shares.
+
+3. **Therefore coverage is judged by SUBTREE, never by exact mountpoint.** A
+   mount at or beneath a declared share is owned by that share: tearing the
+   share's subtree down removes it, and it returns on the next traversal.
+   Only a mount of the same server living *outside* every declared share is a
+   real coverage gap. The health monitor's stray check applies exactly this
+   rule; comparing raw mountpoint strings instead would report a hundred-plus
+   phantom gaps on a correctly-configured host and refuse recovery forever.
 
 ## Non-goals (v1)
 
