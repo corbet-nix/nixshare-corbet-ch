@@ -210,18 +210,24 @@ timer, and escalates only on a sustained stall:
    can never be served from the attribute cache (`lookupcache=positive`
    caches only successful lookups) — without this, a mountpoint something
    else keeps touching can stay cache-warm for an entire incident and the
-   probe never forces a live RPC at all. The second is an actual directory
-   listing (`ls -la`) of the mountpoint, because a wedge confined to
-   READDIRPLUS has been observed leaving plain `stat()`/read/write on the
-   same mount working normally for hours — a probe built from `stat()`
-   alone cannot see that class regardless of tuning. The second check is a
-   narrower guarantee than the first: it targets the mountpoint itself
-   rather than a target constructed to defeat caching, so on a share
-   something else lists within `actimeo`, it can still read from a warm
-   directory-page cache — a known, stated gap, not a silent one (see
-   `pkgs/nixshare-health.nix`'s header). Both checks assume this provider's
+   probe never forces a live RPC at all. The second reads a names-only,
+   unsorted directory listing from the mountpoint (`ls -U1 --color=never`), because
+   a wedge confined to READDIRPLUS has been observed leaving plain
+   `stat()`/read/write on the same mount working normally for hours — a probe
+   built from `stat()` alone cannot see that class regardless of tuning. It
+   deliberately does not use a full `ls -la`: that stats every child and, on
+   a ZFS `crossmnt` tree, can cross many filesystems and manufacture seconds
+   of cold export-cache work. The second check is a narrower guarantee than
+   the first: it targets the mountpoint itself rather than a target
+   constructed to defeat caching, so on a share something else scans within
+   `actimeo`, it can still read from a warm directory-page cache — a known,
+   stated gap, not a silent one (see `pkgs/nixshare-health.nix`'s header).
+   Both checks assume this provider's
    `lookupcache=positive`/`actimeo` defaults; CIFS shares run the same
-   probe without an equivalent documented guarantee.
+   probe without an equivalent documented guarantee. If the server uses
+   `root_squash` and the share root is not world-readable, set
+   `health.probeUser`: only these two read-only operations drop to that local
+   identity, while all recovery actions remain root.
 2. **Hysteresis** — `consecutiveFailures` bad ticks in a row before acting.
    A big copy, a cold cache or a scrub on the server produces one slow tick,
    never a sustained one; the client wedge never clears on its own, so
@@ -247,9 +253,15 @@ incident, twice.
 The client is destroyed only when **every** mount of that server is gone
 **and** the fscache cookies pinning it are released. So `reset-client` stops
 all of the peer's mounts and automounts, stops `cachefilesd`, unloads the
-`cachefiles` module, then brings it all back. That is why the config is
-rendered as peer groups rather than a flat share list: a per-share view
-makes the only effective cure unexpressible.
+`cachefiles` module, and then waits for the captured client and volume rows
+and all of its live TCP/2049 sockets to disappear before bringing anything
+back. A successful `umount -f -l` only proves namespace detachment: an open
+reference can keep the old client alive. If that kernel state remains after
+`health.resetTeardownTimeoutSec`, the monitor restores the mounts but reports
+`RESET INCOMPLETE` with separate client, volume, and socket counts. It never
+calls that path a complete client reset. That is why the config is rendered
+as peer groups rather than a flat share list: a per-share view makes the only
+effective cure unexpressible.
 
 `reset-client` only ever runs for `protocol = "nfs"`, only after a plain
 remount has already been tried and failed, and never when the server is
@@ -311,6 +323,13 @@ them would have made recovery impossible while looking like it ran.
 - `watchdog.alertCommand` — a shell command prefix the watchdog appends a
   message to and runs on every force-unmount; intended to be filled from
   nixpush's `mkSendCommand` (see Quickstart), not a hard dependency.
+- `health.probeUser` — optional local identity for read-only health probes;
+  needed for non-world-readable NFS roots behind `root_squash`. Recovery
+  remains root.
+- `health.resetTeardownTimeoutSec` (default `30`) — bounded wait between
+  force-lazy-unmount and remount during `reset-client`. Completion requires
+  the target NFS client, its volumes, and live TCP/2049 transports to vanish;
+  retained state produces a typed incomplete-reset alert instead.
 
 `nixshare.providers.*` — internal registry, set by provider
 modules, not meant to be set directly.
@@ -491,14 +510,16 @@ usual NFS assumptions gets it wrong:
                         /etc/exports stays EMPTY          ← by design, not omission
         │
         ▼
-  inheritance fans out  a handful of property sets become hundreds of exports,
-                        because child datasets inherit sharenfs from their parent
+  reconcile descendants inherited sharenfs is made locally `off` on undeclared
+                        ZFS filesystems below each crossmnt root; zvols and
+                        explicitly declared children are skipped
         │
         ▼
   client mounts a share nixshare.shares.<name> → one .mount/.automount unit
         │
         ▼
-  crossmnt does the rest the kernel SYNTHESIZES a new mount the first time any
+  crossmnt does the rest the kernel IMPLICITLY exports each child with the
+                        parent's options and synthesizes a client mount when a
                         process walks into a child dataset. No unit, no
                         FragmentPath, nothing declares it — and nothing can.
 ```

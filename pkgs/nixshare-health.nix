@@ -67,8 +67,20 @@
 #      either end the entire time; only a reboot cleared it. A probe built
 #      from stat() alone is structurally incapable of detecting that class
 #      no matter how it is tuned. Fixed by adding a second, independent
-#      probe that actually lists the mountpoint (`ls -la`), so a wedge
-#      confined to READDIRPLUS shows up even when every stat() is fine.
+#      probe that reads a names-only directory listing from the mountpoint, so
+#      a wedge confined to READDIRPLUS shows up even when every stat() is
+#      fine. This deliberately does NOT `ls -la` the whole directory: on a
+#      crossmnt ZFS tree that stats every child filesystem, multiplying a
+#      harmless cold export-cache miss into seconds of work and making the
+#      health check create the degradation it then tries to cure.
+#
+#   3. The service needs root for recovery, but root is deliberately mapped to
+#      the anonymous uid by an NFS `root_squash` export. On a non-world-readable
+#      share root, both directory probes therefore fail immediately with
+#      EACCES even though the intended user has normal access. That is not a
+#      degraded client. `health.probeUser` runs only the two read-only probes
+#      under the consumer's identity with `setpriv`; all decisions and every
+#      recovery action remain in the root service.
 #
 # Curing this second class is not guaranteed -- the one real incident needed
 # a reboot even after manual intervention -- which is exactly why the
@@ -77,8 +89,9 @@
 # What detection buys is the alert firing in minutes instead of the person
 # at the keyboard being the only sensor, for however long they tolerate it.
 #
-# HONEST LIMIT ON FIX 2: probe 2 lists the mountpoint itself, not a target
-# constructed to defeat caching the way probe 1's nonexistent name does.
+# HONEST LIMIT ON FIX 2: probe 2 reads directory names from the mountpoint
+# itself, not a target constructed to defeat caching the way probe 1's
+# nonexistent name does.
 # `lookupcache` (probe 1's guarantee) governs LOOKUP caching only; directory
 # CONTENT is governed separately by `actimeo`/`acdirmax`, so if something
 # else lists that same mountpoint within the cache window, probe 2 can still
@@ -103,11 +116,16 @@
 # (consecutive-failure counts, cure cooldown stamps) lives in files under
 # the configured stateDir, not in the process. A genuinely resident daemon
 # would warrant Rust; this is not that.
-{ lib, writeShellApplication, jq, systemd, util-linux, coreutils, kmod, iproute2 }:
+{ lib, writeShellApplication, bash, jq, systemd, util-linux, coreutils, gawk, gnugrep, kmod, iproute2 }:
 
 writeShellApplication {
   name = "nixshare-health";
-  runtimeInputs = [ jq systemd util-linux coreutils kmod iproute2 ];
+  # This is the executable's complete command closure.  Do not rely on the
+  # ambient unit PATH: system-manager deliberately supplies a store-only PATH,
+  # and recovery used to reach its teardown phase only to discover that `awk`
+  # was absent.  `grep` is equally real even though its missing-command status
+  # is hidden inside the optional kernel-marker pipeline.
+  runtimeInputs = [ jq systemd util-linux coreutils gawk gnugrep kmod iproute2 ];
   text = ''
     # nixshare-health -- see pkgs/nixshare-health.nix and README.md
     # "How the health monitor works" for the full explanation.
@@ -133,11 +151,25 @@ writeShellApplication {
 
     degraded_ms=$(jq -r '.degradedLatencyMs' "$config_file")
     probe_timeout=$(jq -r '.probeTimeoutSec' "$config_file")
+    probe_user=$(jq -r '.probeUser // empty' "$config_file")
     needed_fails=$(jq -r '.consecutiveFailures' "$config_file")
     cooldown=$(jq -r '.cooldownSec' "$config_file")
     recovery=$(jq -r '.recovery' "$config_file")
+    reset_teardown_timeout=$(jq -r '.resetTeardownTimeoutSec' "$config_file")
     state_dir=$(jq -r '.stateDir' "$config_file")
     alert_command=$(jq -r '.alertCommand // empty' "$config_file")
+
+    probe_command=()
+    if [ -n "$probe_user" ]; then
+      if ! probe_uid=$(id -u "$probe_user") || ! probe_gid=$(id -g "$probe_user"); then
+        echo "nixshare-health: configured probeUser does not exist: $probe_user" >&2
+        exit 1
+      fi
+      # Drop privilege only around the two read-only filesystem operations.
+      # --init-groups preserves the user's ordinary supplementary access;
+      # the surrounding monitor remains root for systemd/mount recovery.
+      probe_command=(setpriv --reuid "$probe_uid" --regid "$probe_gid" --init-groups)
+    fi
 
     mkdir -p "$state_dir"
 
@@ -176,10 +208,15 @@ writeShellApplication {
     # separates "client is wedged" (curable) from "server is down or the
     # network is gone" (not curable, and thrashing would make it worse).
     # bash's own /dev/tcp -- no extra tool, no ICMP dependency (ICMP can be
-    # filtered while 2049 is fine, and vice versa).
+    # filtered while 2049 is fine, and vice versa). The absolute store path
+    # is load-bearing: system-manager units receive a store-only PATH, and a
+    # bare `bash` here once made every live server look unreachable while
+    # stderr suppression hid the missing-command error. This gate decides
+    # whether client recovery runs at all, so it must not depend on ambient
+    # PATH.
     server_reachable() {
       local peer="$1" port="''${2:-2049}"
-      timeout 5 bash -c "exec 3<>/dev/tcp/$peer/$port" 2>/dev/null
+      timeout 5 ${lib.getExe bash} -c "exec 3<>/dev/tcp/$peer/$port" 2>/dev/null
     }
 
     # Milliseconds for TWO probes against the mountpoint -- see "THE PROBE
@@ -211,24 +248,27 @@ writeShellApplication {
       # just that a warm attribute-cache entry hasn't expired yet. The `||`
       # is load-bearing under `set -e`: this stat is EXPECTED to fail
       # (ENOENT) on every healthy tick, and that must not abort the script.
-      timeout -k 5 "$probe_timeout" stat -c %i "$mp/.nixshare-health-probe" >/dev/null 2>&1 || rc1=$?
-      # Probe 2: an actual directory listing. Deliberately NOT redundant
-      # with probe 1 -- this is what catches a wedge confined to
-      # READDIRPLUS while plain stat() keeps working, the failure class
-      # neither probe 1 nor the original single-stat probe can see.
-      timeout -k 5 "$probe_timeout" ls -la "$mp" >/dev/null 2>&1 || rc2=$?
+      timeout -k 5 "$probe_timeout" "''${probe_command[@]}" stat -c %i "$mp/.nixshare-health-probe" >/dev/null 2>&1 || rc1=$?
+      # Probe 2: read directory names without metadata. Deliberately NOT
+      # redundant with probe 1 -- this catches a wedge confined to
+      # READDIRPLUS while plain stat() keeps working. `ls -U1` does not
+      # sort and, with metadata/color disabled, does not stat the children.
+      # The old `ls -la` did: on ZFS crossmnt trees it crossed every child
+      # filesystem, multiplying one ordinary cold export-cache miss per
+      # child into a false ten-second outage and a needless reset.
+      timeout -k 5 "$probe_timeout" "''${probe_command[@]}" ls -U1 --color=never "$mp" >/dev/null 2>&1 || rc2=$?
       end=$(date +%s%N)
       echo $(( (end - start) / 1000000 ))
       # rc1 and rc2 are NOT interchangeable, because a healthy tick is
       # expected to end each sub-probe differently. Probe 1's stat is
       # expected to FAIL (ENOENT) every time -- that is the whole point --
       # so only a timeout counts against it (124 = timeout's own TERM kill,
-      # 137 = the -k KILL follow-up). Probe 2's ls is expected to SUCCEED
-      # every time -- listing a mount that is actually up is not supposed to
+      # 137 = the -k KILL follow-up). Probe 2's names-only scan is expected to
+      # SUCCEED every time -- reading an established mount is not supposed to
       # fail -- so ANY nonzero from it (ESTALE, EIO, a permission problem,
       # not just a timeout) is a real signal and must count as degraded.
       # Collapsing these into one shared check would silently reclassify a
-      # fast, genuine ls failure as a healthy tick.
+      # fast, genuine directory-scan failure as a healthy tick.
       if [ "$rc1" -eq 124 ] || [ "$rc1" -eq 137 ] || [ "$rc2" -ne 0 ]; then
         return 1
       fi
@@ -253,6 +293,8 @@ writeShellApplication {
         *) echo "$raw" ;;
       esac
     }
+
+    ${builtins.readFile ./nixshare-health-reset.sh}
 
     # Every mount of a given server shares ONE nfs_client, so `reset-client`
     # can only destroy it if it tears down ALL of them. This lists mounts of
@@ -552,6 +594,15 @@ writeShellApplication {
         continue
       fi
 
+      # Snapshot the exact NFS clients backing this peer's declared mount
+      # roots while those mounts still exist. The later teardown proof
+      # joins mountinfo device IDs to nfsfs/volumes, so it does not depend on
+      # the configured peer name and the kernel hostname spelling agreeing.
+      if ! nixshare_capture_target_nfs_clients "''${mps[@]}"; then
+        notify "$peer -- REFUSING reset-client [observation-unavailable]: could not identify the target NFS client through mountinfo and nfsfs/volumes. Not touching anything."
+        continue
+      fi
+
       echo "nixshare-health: $peer -- tearing down the shared nfs_client (all ''${#mps[@]} mount(s) + fscache)"
 
       # Arm the restore guarantee BEFORE the first stop, so any death from
@@ -587,9 +638,25 @@ writeShellApplication {
       # zero. Harmless no-op when the module is absent or not in use.
       modprobe -r cachefiles 2>/dev/null || true
 
+      # A successful umount command only proves namespace detachment. Open
+      # references can keep the old mount, its nfs_client, volumes and RPC
+      # transports alive after `umount -f -l` returns. Remounting at that
+      # point simply reconnects to the old client and makes the reset a
+      # no-op. Prove the captured kernel identities and their live TCP:2049
+      # sockets are gone before restore; the wait is explicitly bounded.
+      reset_incomplete=""
+      if ! nixshare_wait_for_nfs_teardown "$reset_teardown_timeout"; then
+        reset_incomplete="$nfs_teardown_state"
+      fi
+
       # Same code path the trap uses, so the normal and the interrupted case
       # can never drift apart. Clears the armed state on success.
       restore_torn_down
+
+      if [ -n "$reset_incomplete" ]; then
+        notify "$peer RESET INCOMPLETE [$reset_incomplete] after waiting ''${reset_teardown_timeout}s for kernel teardown. Mounts were restored, but the old client was not proven destroyed; this run is not a complete nfs_client reset. Open references or retained kernel transports require manual intervention."
+        continue
+      fi
 
       sleep 2
       final=0

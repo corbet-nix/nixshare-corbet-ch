@@ -242,9 +242,11 @@ let
   healthConfig = {
     degradedLatencyMs = cfg.health.degradedLatencyMs;
     probeTimeoutSec = cfg.health.probeTimeoutSec;
+    probeUser = cfg.health.probeUser;
     consecutiveFailures = cfg.health.consecutiveFailures;
     cooldownSec = cfg.health.cooldownSec;
     recovery = cfg.health.recovery;
+    resetTeardownTimeoutSec = cfg.health.resetTeardownTimeoutSec;
     stateDir = cfg.health.stateDir;
     alertCommand = cfg.health.alertCommand;
     peers = healthPeerGroups;
@@ -467,9 +469,10 @@ in
         default = 500;
         description = ''
           Each tick runs TWO checks per share -- a `stat()` guaranteed to
-          reach the server (never cache-served) and a directory listing
-          (catches a wedge confined to READDIRPLUS that the stat alone
-          cannot see; see pkgs/nixshare-health.nix). Either one taking
+          reach the server (never cache-served) and a names-only directory
+          scan (catches a wedge confined to READDIRPLUS that the stat alone
+          cannot see without statting every child; see
+          pkgs/nixshare-health.nix). Either one taking
           longer than this counts the probe as degraded. Healthy is
           single-digit milliseconds even over a WireGuard overlay; the real
           incident this defends against measured 3263 ms for one stat. 500
@@ -483,6 +486,20 @@ in
         type = types.ints.positive;
         default = 10;
         description = "Hard bound on EACH of the tick's two sub-probes (see `degradedLatencyMs`), so a fully-hung mount cannot wedge the monitor itself -- worst case one tick is bounded by twice this value. A timeout counts as the most degraded reading possible.";
+      };
+
+      probeUser = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "alice";
+        description = ''
+          Local user identity for the two read-only mount probes. Recovery
+          itself always remains root. Set this when an export uses
+          `root_squash` and its mount root is not world-readable: probing as
+          root would then receive an immediate EACCES, which is a permission
+          mismatch rather than evidence of a slow or wedged client. `null`
+          preserves root probes for system-wide mounts that root can read.
+        '';
       };
 
       consecutiveFailures = mkOption {
@@ -523,6 +540,20 @@ in
           incident in pkgs/nixshare-health.nix's header). `reset-client`
           only ever runs on `protocol = "nfs"`, and never when the server is
           unreachable.
+        '';
+      };
+
+      resetTeardownTimeoutSec = mkOption {
+        type = types.ints.positive;
+        default = 30;
+        description = ''
+          Maximum time `reset-client` waits after force-lazy-unmounting the
+          peer before remounting. A successful unmount command is not proof
+          that open references released the old NFS client. The monitor
+          requires the captured client and volume rows plus its live
+          TCP/2049 transports to disappear from the kernel within this
+          bound. Otherwise it restores the mounts and reports a typed
+          incomplete reset without claiming that the client was rebuilt.
         '';
       };
 
