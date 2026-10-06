@@ -81,13 +81,13 @@ in
         message = "nixshare.fscache.cacheDir must be an absolute path.";
       }
       {
-        assertion = fsc.watermarks.brun > fsc.watermarks.bcull
-          && fsc.watermarks.bcull > fsc.watermarks.bstop;
+        assertion =
+          fsc.watermarks.brun > fsc.watermarks.bcull && fsc.watermarks.bcull > fsc.watermarks.bstop;
         message = "nixshare.fscache watermarks must satisfy brun > bcull > bstop.";
       }
       {
-        assertion = fsc.watermarks.frun > fsc.watermarks.fcull
-          && fsc.watermarks.fcull > fsc.watermarks.fstop;
+        assertion =
+          fsc.watermarks.frun > fsc.watermarks.fcull && fsc.watermarks.fcull > fsc.watermarks.fstop;
         message = "nixshare.fscache inode watermarks must satisfy frun > fcull > fstop.";
       }
     ];

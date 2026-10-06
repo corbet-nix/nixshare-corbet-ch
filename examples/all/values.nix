@@ -69,12 +69,18 @@
     # ONE ADDED FLAG, and the reason `trailingArgs` exists. The catalogue's own flags come first,
     # this lands next, and the positional `posix /data` the gateway reads off the end of argv stays
     # last -- which a single appended list could not do.
-    args = [ "--cors-allow-origin" "https://example.com" ];
+    args = [
+      "--cors-allow-origin"
+      "https://example.com"
+    ];
 
     # One cluster's appetite, stated nowhere in the catalogue.
     resources = {
       cpu.request = "50m";
-      memory = { request = "64Mi"; limit = "512Mi"; };
+      memory = {
+        request = "64Mi";
+        limit = "512Mi";
+      };
     };
 
     state.data.hostPath = "/example/state/objects";
@@ -90,8 +96,14 @@
     # A TENANT BELOW THE ROOT CREDENTIAL: not something the gateway reads, so the catalogue has no
     # word for it, and still not a reason to load a whole Secret. Named variable by variable.
     secretEnv = {
-      EXAMPLE_TENANT_ACCESS_KEY = { secret = "example-gateway-tenant"; key = "example-access-key"; };
-      EXAMPLE_TENANT_SECRET_KEY = { secret = "example-gateway-tenant"; key = "example-secret-key"; };
+      EXAMPLE_TENANT_ACCESS_KEY = {
+        secret = "example-gateway-tenant";
+        key = "example-access-key";
+      };
+      EXAMPLE_TENANT_SECRET_KEY = {
+        secret = "example-gateway-tenant";
+        key = "example-secret-key";
+      };
     };
   };
 

@@ -33,11 +33,17 @@ rec {
 
   # The shared half of both providers' assertion text. The caller supplies the option path, because
   # naming the exact option the operator has to go and fix is the whole value of the message.
-  unsafeTreeNameMessage = { optionPath, tree, unit }: ''
-    ${optionPath} is not a safe ZFS dataset name: "${tree}".
+  unsafeTreeNameMessage =
+    {
+      optionPath,
+      tree,
+      unit,
+    }:
+    ''
+      ${optionPath} is not a safe ZFS dataset name: "${tree}".
 
-    It must match ${safeTreeNamePattern}. ZFS itself permits other characters (including spaces),
-    but this module inlines the name into a root shell script (${unit}), so anything outside that
-    class is refused at build time rather than risked at runtime.
-  '';
+      It must match ${safeTreeNamePattern}. ZFS itself permits other characters (including spaces),
+      but this module inlines the name into a root shell script (${unit}), so anything outside that
+      class is refused at build time rather than risked at runtime.
+    '';
 }

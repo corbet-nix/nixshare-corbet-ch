@@ -117,7 +117,19 @@
 # (consecutive-failure counts, cure cooldown stamps) lives in files under
 # the configured stateDir, not in the process. A genuinely resident daemon
 # would warrant Rust; this is not that.
-{ lib, writeShellApplication, bash, jq, systemd, util-linux, coreutils, gawk, gnugrep, kmod, iproute2 }:
+{
+  lib,
+  writeShellApplication,
+  bash,
+  jq,
+  systemd,
+  util-linux,
+  coreutils,
+  gawk,
+  gnugrep,
+  kmod,
+  iproute2,
+}:
 
 writeShellApplication {
   name = "nixshare-health";
@@ -126,7 +138,16 @@ writeShellApplication {
   # and recovery used to reach its teardown phase only to discover that `awk`
   # was absent.  `grep` is equally real even though its missing-command status
   # is hidden inside the optional kernel-marker pipeline.
-  runtimeInputs = [ jq systemd util-linux coreutils gawk gnugrep kmod iproute2 ];
+  runtimeInputs = [
+    jq
+    systemd
+    util-linux
+    coreutils
+    gawk
+    gnugrep
+    kmod
+    iproute2
+  ];
   text = ''
     # nixshare-health -- see pkgs/nixshare-health.nix and README.md
     # "How the health monitor works" for the full explanation.

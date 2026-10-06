@@ -20,9 +20,12 @@ let
   # `cacheSettings` is opaque freeform at the core schema level (see
   # core.nix) -- this is where those keys actually get interpreted, with
   # the recognized-key list and defaults documented once, here.
-  opt = s: key: default: s.cacheSettings.${key} or default;
+  opt =
+    s: key: default:
+    s.cacheSettings.${key} or default;
 
-  mkOptionsString = s:
+  mkOptionsString =
+    s:
     let
       nfsvers = opt s "nfsvers" "4.2";
       timeo = opt s "timeo" "50"; # deciseconds; 50 = 5s per RPC retry
@@ -63,8 +66,9 @@ let
         "actimeo=${actimeo}"
         "lookupcache=${lookupcache}"
         "nconnect=${nconnect}"
-      ] ++ optional useFsc "fsc"
-        ++ optional useSoftreval "softreval";
+      ]
+      ++ optional useFsc "fsc"
+      ++ optional useSoftreval "softreval";
     in
     concatStringsSep "," (base ++ s.extraOptions);
 
@@ -122,34 +126,32 @@ in
     # ALREADY loaded (so the setting takes effect on switch, without
     # demanding a reboot to become true). The parameter is 0644 in sysfs,
     # so the running value is writable.
-    environment.etc."modprobe.d/nixshare-nfs.conf" =
-      mkIf (cfg.nfsClient.delegationWatermark != null) {
-        text = ''
-          # Managed by nixshare (modules/providers/nfs.nix).
-          options nfsv4 delegation_watermark=${toString cfg.nfsClient.delegationWatermark}
-        '';
-      };
+    environment.etc."modprobe.d/nixshare-nfs.conf" = mkIf (cfg.nfsClient.delegationWatermark != null) {
+      text = ''
+        # Managed by nixshare (modules/providers/nfs.nix).
+        options nfsv4 delegation_watermark=${toString cfg.nfsClient.delegationWatermark}
+      '';
+    };
 
-    systemd.services.nixshare-nfs-client-tunables =
-      mkIf (cfg.nfsClient.delegationWatermark != null) {
-        description = "Apply nixshare NFS client tunables to the already-loaded nfsv4 module";
-        wantedBy = [ "multi-user.target" ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-        };
-        script = ''
-          p=/sys/module/nfsv4/parameters/delegation_watermark
-          # Absent means nfsv4 is not loaded yet; modprobe.d above will
-          # supply the value at load time, so this is a no-op, not a failure.
-          if [ -w "$p" ]; then
-            echo ${toString cfg.nfsClient.delegationWatermark} > "$p"
-            echo "nixshare: delegation_watermark = $(cat $p)"
-          else
-            echo "nixshare: nfsv4 not loaded; modprobe.d will apply the watermark at load"
-          fi
-        '';
+    systemd.services.nixshare-nfs-client-tunables = mkIf (cfg.nfsClient.delegationWatermark != null) {
+      description = "Apply nixshare NFS client tunables to the already-loaded nfsv4 module";
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
       };
+      script = ''
+        p=/sys/module/nfsv4/parameters/delegation_watermark
+        # Absent means nfsv4 is not loaded yet; modprobe.d above will
+        # supply the value at load time, so this is a no-op, not a failure.
+        if [ -w "$p" ]; then
+          echo ${toString cfg.nfsClient.delegationWatermark} > "$p"
+          echo "nixshare: delegation_watermark = $(cat $p)"
+        else
+          echo "nixshare: nfsv4 not loaded; modprobe.d will apply the watermark at load"
+        fi
+      '';
+    };
 
     # ── `fsc` IS genuinely per-share, and it can differ between a share and
     # its own SUBTREE -- which is what makes a granular cache policy
@@ -179,76 +181,71 @@ in
     # alone cleared it. Ancestry cannot explain that one -- the shared
     # NFSv4 pseudo-root is the obvious suspect but was not proven. If you
     # see unexplained fsc on a share, remount it alone and re-check.)
-    assertions =
-      [
-        {
-          assertion = fscShares == { } || fscacheEnabled;
-          message = ''
-            At least one NFS share sets cacheSettings.fsc = "true", but
-            nixshare.fscache.enable is false or the fscache provider is not
-            imported. Import nixshare's fscache-provider and enable its local
-            cache daemon before requesting persistent NFS caching.
-          '';
-        }
-      ] ++ (let
+    assertions = [
+      {
+        assertion = fscShares == { } || fscacheEnabled;
+        message = ''
+          At least one NFS share sets cacheSettings.fsc = "true", but
+          nixshare.fscache.enable is false or the fscache provider is not
+          imported. Import nixshare's fscache-provider and enable its local
+          cache daemon before requesting persistent NFS caching.
+        '';
+      }
+    ]
+    ++ (
+      let
         fscOf = s: (opt s "fsc" "false") == "true";
-        under = a: b: a.peer == b.peer
-          && a.mountpoint != b.mountpoint
-          && hasPrefix "${b.mountpoint}/" a.mountpoint;
+        under =
+          a: b: a.peer == b.peer && a.mountpoint != b.mountpoint && hasPrefix "${b.mountpoint}/" a.mountpoint;
         cachedAncestors = s: filter (o: fscOf o && under s o) (attrValues nfsShares);
       in
-      mapAttrsToList
-        (name: s: {
-          assertion = cachedAncestors s == [ ];
-          message = ''
-            nixshare.shares.${name} (${s.mountpoint}) is enclosed by a share
-            that sets cacheSettings.fsc = "true"
-            (${concatStringsSep ", " (map (o: o.mountpoint) (cachedAncestors s))}),
-            so its OWN fsc setting will be discarded at mount time.
+      mapAttrsToList (name: s: {
+        assertion = cachedAncestors s == [ ];
+        message = ''
+          nixshare.shares.${name} (${s.mountpoint}) is enclosed by a share
+          that sets cacheSettings.fsc = "true"
+          (${concatStringsSep ", " (map (o: o.mountpoint) (cachedAncestors s))}),
+          so its OWN fsc setting will be discarded at mount time.
 
-            A mount inherits fsc from an already-mounted ancestor. Measured
-            deterministically: with a cached parent live, 9 of 9 child mounts
-            asking for no fsc came up cached anyway; with the parent
-            unmounted, 4 of 4 honoured themselves. Nothing in the generated
-            unit file reveals this -- only /proc/mounts does.
+          A mount inherits fsc from an already-mounted ancestor. Measured
+          deterministically: with a cached parent live, 9 of 9 child mounts
+          asking for no fsc came up cached anyway; with the parent
+          unmounted, 4 of 4 honoured themselves. Nothing in the generated
+          unit file reveals this -- only /proc/mounts does.
 
-            Fix: set cacheSettings.fsc = "false" (or leave it unset) on the
-            enclosing share and declare caching on the leaves that should
-            actually have it.
-          '';
-        })
-        nfsShares);
+          Fix: set cacheSettings.fsc = "false" (or leave it unset) on the
+          enclosing share and declare caching on the leaves that should
+          actually have it.
+        '';
+      }) nfsShares
+    );
 
-    systemd.mounts = mapAttrsToList
-      (_: s: {
-        what = "${s.peer}:${s.remotePath}";
-        where = s.mountpoint;
-        type = "nfs4";
-        options = mkOptionsString s;
-        mountConfig = {
-          # LazyUnmount here covers ordinary systemd-driven teardown
-          # (idle timeout, service stop, shutdown) -- a non-lazy stop
-          # against a degraded peer can itself hang. It's a DIFFERENT
-          # mechanism from the watchdog's own explicit `umount -f -l`,
-          # which handles a stuck ESTABLISH attempt, proactively, before
-          # a teardown would even be reached.
-          LazyUnmount = true;
-          TimeoutSec = "${toString cfg.establishTimeoutSec}s";
-        };
-        # An outage must not permanently disarm the automount by tripping
-        # systemd's default start-rate-limit (5 starts/10s) -- a single
-        # bad peer window shouldn't cost every later automount trigger
-        # for the rest of the boot.
-        unitConfig.StartLimitIntervalSec = 0;
-      })
-      nfsShares;
+    systemd.mounts = mapAttrsToList (_: s: {
+      what = "${s.peer}:${s.remotePath}";
+      where = s.mountpoint;
+      type = "nfs4";
+      options = mkOptionsString s;
+      mountConfig = {
+        # LazyUnmount here covers ordinary systemd-driven teardown
+        # (idle timeout, service stop, shutdown) -- a non-lazy stop
+        # against a degraded peer can itself hang. It's a DIFFERENT
+        # mechanism from the watchdog's own explicit `umount -f -l`,
+        # which handles a stuck ESTABLISH attempt, proactively, before
+        # a teardown would even be reached.
+        LazyUnmount = true;
+        TimeoutSec = "${toString cfg.establishTimeoutSec}s";
+      };
+      # An outage must not permanently disarm the automount by tripping
+      # systemd's default start-rate-limit (5 starts/10s) -- a single
+      # bad peer window shouldn't cost every later automount trigger
+      # for the rest of the boot.
+      unitConfig.StartLimitIntervalSec = 0;
+    }) nfsShares;
 
-    systemd.automounts = mapAttrsToList
-      (_: s: {
-        where = s.mountpoint;
-        wantedBy = [ "multi-user.target" ];
-        automountConfig.TimeoutIdleSec = toString s.automountIdleTimeoutSec;
-      })
-      nfsShares;
+    systemd.automounts = mapAttrsToList (_: s: {
+      where = s.mountpoint;
+      wantedBy = [ "multi-user.target" ];
+      automountConfig.TimeoutIdleSec = toString s.automountIdleTimeoutSec;
+    }) nfsShares;
   };
 }

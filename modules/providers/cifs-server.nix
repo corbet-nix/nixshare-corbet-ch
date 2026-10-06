@@ -16,7 +16,12 @@
 # providers): `services.samba`/`services.samba-wsdd`/`services.avahi` are
 # full NixOS service modules with no system-manager equivalent -- this
 # provider is nixosModules-only.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.nixshare.server.cifs;
 
@@ -71,7 +76,10 @@ in
 
     trustedInterfaces = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ "br0" "tailscale0" ];
+      default = [
+        "br0"
+        "tailscale0"
+      ];
       description = ''
         Interfaces the firewall opens SMB (tcp/445,139) + discovery (nmbd
         udp/137,138; WSD udp/3702 + tcp/5357; mDNS udp/5353) on.
@@ -107,16 +115,14 @@ in
     # constraint on the value is one you cannot forget. Keeping the two
     # providers symmetric matters for the same reason -- the next person to add
     # a third provider copies whichever one they read first.
-    assertions = map
-      (tree: {
-        assertion = safeZfsTreeName tree;
-        message = unsafeTreeNameMessage {
-          optionPath = "nixshare.server.cifs.sharesmb";
-          inherit tree;
-          unit = "smb-shares-apply.service";
-        };
-      })
-      cfg.sharesmb;
+    assertions = map (tree: {
+      assertion = safeZfsTreeName tree;
+      message = unsafeTreeNameMessage {
+        optionPath = "nixshare.server.cifs.sharesmb";
+        inherit tree;
+        unit = "smb-shares-apply.service";
+      };
+    }) cfg.sharesmb;
 
     services.samba = {
       enable = true;
@@ -207,10 +213,20 @@ in
     # sharesmb, then share. Runs after smbd; idempotent + tolerant.
     systemd.services.smb-shares-apply = {
       description = "Apply the nixshare.server.cifs.sharesmb list onto the pool (self-describing SMB shares)";
-      after = [ "samba-smbd.service" "zfs-mount.service" ];
+      after = [
+        "samba-smbd.service"
+        "zfs-mount.service"
+      ];
       wantedBy = [ "multi-user.target" ];
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
-      path = [ config.boot.zfs.package pkgs.samba pkgs.coreutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      path = [
+        config.boot.zfs.package
+        pkgs.samba
+        pkgs.coreutils
+      ];
       script = applyScript;
     };
 
@@ -256,8 +272,17 @@ in
     };
 
     networking.firewall.interfaces = lib.genAttrs cfg.trustedInterfaces (_: {
-      allowedTCPPorts = [ 445 139 5357 ];
-      allowedUDPPorts = [ 137 138 3702 5353 ];
+      allowedTCPPorts = [
+        445
+        139
+        5357
+      ];
+      allowedUDPPorts = [
+        137
+        138
+        3702
+        5353
+      ];
     });
   };
 }

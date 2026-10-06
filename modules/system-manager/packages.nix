@@ -5,7 +5,12 @@
 # reconciler. Once those packages exist, nixshare makes its selected packages
 # explicit, so a package that happened to arrive as another package's
 # dependency cannot silently disappear when that unrelated dependency does.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.nixshare;

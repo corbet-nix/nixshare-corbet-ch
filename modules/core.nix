@@ -27,7 +27,12 @@
 # live-managed /etc/hosts. nixshare works identically with a peer name
 # resolved by nixnet, by plain DNS, or by a hand-edited /etc/hosts line --
 # it has no idea which, and doesn't need to.
-{ lib, config, pkgs, ... }:
+{
+  lib,
+  config,
+  pkgs,
+  ...
+}:
 
 with lib;
 
@@ -37,7 +42,10 @@ let
   shareType = types.submodule {
     options = {
       protocol = mkOption {
-        type = types.enum [ "nfs" "cifs" ];
+        type = types.enum [
+          "nfs"
+          "cifs"
+        ];
         description = ''
           Which provider module builds this share's mount unit. Requires
           the matching `nixosModules.nfs-provider`/`.cifs-provider` (or
@@ -156,7 +164,10 @@ let
   # ---------------------------------------------------------------------
   providerRegistryType = types.submodule {
     options = {
-      enable = mkOption { type = types.bool; default = false; };
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+      };
       archPackages = mkOption {
         type = types.listOf types.str;
         default = [ ];
@@ -180,13 +191,13 @@ let
   # Falling back to a whole default record first sidesteps that.
   providerEnabled = protocol: (cfg.providers.${protocol} or { enable = false; }).enable;
 
-  providerArchPackages = concatMap
-    (provider: if provider.enable then provider.archPackages else [ ])
-    (attrValues cfg.providers);
+  providerArchPackages = concatMap (
+    provider: if provider.enable then provider.archPackages else [ ]
+  ) (attrValues cfg.providers);
 
-  providerAurPackages = concatMap
-    (provider: if provider.enable then provider.aurPackages else [ ])
-    (attrValues cfg.providers);
+  providerAurPackages = concatMap (provider: if provider.enable then provider.aurPackages else [ ]) (
+    attrValues cfg.providers
+  );
 
   # ---------------------------------------------------------------------
   # Watchdog config render (design note above package.nix's own header
@@ -195,13 +206,11 @@ let
   # in this one JSON file, read fresh every tick.
   # ---------------------------------------------------------------------
   watchdogConfig = {
-    shares = mapAttrsToList
-      (name: s: {
-        inherit name;
-        mountpoint = s.mountpoint;
-        automountTimeoutSec = s.automountTimeoutSec;
-      })
-      cfg.shares;
+    shares = mapAttrsToList (name: s: {
+      inherit name;
+      mountpoint = s.mountpoint;
+      automountTimeoutSec = s.automountTimeoutSec;
+    }) cfg.shares;
     alertCommand = cfg.watchdog.alertCommand;
   };
 
@@ -219,26 +228,33 @@ let
   # ---------------------------------------------------------------------
   healthPeerGroups =
     let
-      entries = mapAttrsToList (name: s: { key = "${s.peer}|${s.protocol}"; inherit name; share = s; }) cfg.shares;
+      entries = mapAttrsToList (name: s: {
+        key = "${s.peer}|${s.protocol}";
+        inherit name;
+        share = s;
+      }) cfg.shares;
       keys = lib.unique (map (e: e.key) entries);
     in
-    map
-      (k:
-        let
-          members = lib.filter (e: e.key == k) entries;
-          first = (lib.head members).share;
-        in
-        {
-          peer = first.peer;
-          protocol = first.protocol;
-          # The reachability gate's port: the protocol's own well-known
-          # port, so "is the server actually up" is answered by the service
-          # we care about rather than by ICMP (which is routinely filtered
-          # independently of whether the share is serving).
-          port = if first.protocol == "nfs" then 2049 else 445;
-          shares = map (m: { inherit (m) name; mountpoint = m.share.mountpoint; }) members;
-        })
-      keys;
+    map (
+      k:
+      let
+        members = lib.filter (e: e.key == k) entries;
+        first = (lib.head members).share;
+      in
+      {
+        peer = first.peer;
+        protocol = first.protocol;
+        # The reachability gate's port: the protocol's own well-known
+        # port, so "is the server actually up" is answered by the service
+        # we care about rather than by ICMP (which is routinely filtered
+        # independently of whether the share is serving).
+        port = if first.protocol == "nfs" then 2049 else 445;
+        shares = map (m: {
+          inherit (m) name;
+          mountpoint = m.share.mountpoint;
+        }) members;
+      }
+    ) keys;
 
   healthConfig = {
     degradedLatencyMs = cfg.health.degradedLatencyMs;
@@ -522,7 +538,10 @@ in
       };
 
       recovery = mkOption {
-        type = types.enum [ "alert" "reset-client" ];
+        type = types.enum [
+          "alert"
+          "reset-client"
+        ];
         default = "alert";
         description = ''
           How far recovery may escalate.
@@ -601,53 +620,53 @@ in
     # consuming host wires ONE `nixshare.archPackages` into its reconciler (see that option's own
     # doc), and a second sink would be a second thing every consumer has to remember to wire --
     # exactly the shape of omission that leaves a declared package uninstalled with no error.
-    nixshare.archPackages =
-      unique (providerArchPackages ++ optional cfg.syncthing.enable "syncthing");
+    nixshare.archPackages = unique (providerArchPackages ++ optional cfg.syncthing.enable "syncthing");
     nixshare.aurPackages = unique providerAurPackages;
 
     assertions =
       (
-        let mountpoints = mapAttrsToList (_: s: s.mountpoint) cfg.shares;
-        in [{
-          assertion = length mountpoints == length (unique mountpoints);
-          message = ''
-            nixshare.shares has two different shares declaring the
-            same mountpoint -- two systemd automount units racing to own
-            the same path is exactly the kind of failure nixshare exists
-            to prevent, not reproduce. Give each share its own mountpoint.
-          '';
-        }]
+        let
+          mountpoints = mapAttrsToList (_: s: s.mountpoint) cfg.shares;
+        in
+        [
+          {
+            assertion = length mountpoints == length (unique mountpoints);
+            message = ''
+              nixshare.shares has two different shares declaring the
+              same mountpoint -- two systemd automount units racing to own
+              the same path is exactly the kind of failure nixshare exists
+              to prevent, not reproduce. Give each share its own mountpoint.
+            '';
+          }
+        ]
       )
-      ++ (mapAttrsToList
-        (name: s: {
-          assertion = providerEnabled s.protocol;
-          message = ''
-            nixshare.shares.${name}.protocol is "${s.protocol}",
-            but no matching provider module is imported/enabled. Import
-            nixosModules.${s.protocol}-provider (or
-            systemManagerModules.${s.protocol}-provider on a
-            system-manager host) alongside nixosModules.core. Registered
-            providers: ${
-              if cfg.providers == { }
-              then "(none)"
-              else concatStringsSep ", " (attrNames (filterAttrs (_: p: p.enable) cfg.providers))
-            }
-          '';
-        })
-        cfg.shares)
-      ++ (mapAttrsToList
-        (name: s: {
-          assertion = s.automountTimeoutSec > cfg.establishTimeoutSec;
-          message = ''
-            nixshare.shares.${name}.automountTimeoutSec
-            (${toString s.automountTimeoutSec}s) must be greater than
-            nixshare.establishTimeoutSec
-            (${toString cfg.establishTimeoutSec}s) -- otherwise the
-            watchdog could force-unmount an attempt that's still within
-            its own normal establish window, not one that's actually stuck.
-          '';
-        })
-        cfg.shares);
+      ++ (mapAttrsToList (name: s: {
+        assertion = providerEnabled s.protocol;
+        message = ''
+          nixshare.shares.${name}.protocol is "${s.protocol}",
+          but no matching provider module is imported/enabled. Import
+          nixosModules.${s.protocol}-provider (or
+          systemManagerModules.${s.protocol}-provider on a
+          system-manager host) alongside nixosModules.core. Registered
+          providers: ${
+            if cfg.providers == { } then
+              "(none)"
+            else
+              concatStringsSep ", " (attrNames (filterAttrs (_: p: p.enable) cfg.providers))
+          }
+        '';
+      }) cfg.shares)
+      ++ (mapAttrsToList (name: s: {
+        assertion = s.automountTimeoutSec > cfg.establishTimeoutSec;
+        message = ''
+          nixshare.shares.${name}.automountTimeoutSec
+          (${toString s.automountTimeoutSec}s) must be greater than
+          nixshare.establishTimeoutSec
+          (${toString cfg.establishTimeoutSec}s) -- otherwise the
+          watchdog could force-unmount an attempt that's still within
+          its own normal establish window, not one that's actually stuck.
+        '';
+      }) cfg.shares);
 
     environment.etc."nixshare/watchdog.json".source = watchdogConfigFile;
     environment.etc."nixshare/health.json" = mkIf cfg.health.enable { source = healthConfigFile; };

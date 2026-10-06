@@ -59,18 +59,18 @@ let
   # software be pointed at a directory that does not exist yet" is a property of the software and
   # not of the cluster. That is the one term this module takes AWAY from the consumer, on purpose:
   # every wrong answer to it is silent, and the person writing a declaration has no way to know it.
-  stateOf = entry: w:
-    lib.mapAttrs
-      (key: backing:
-        {
-          mountPath = entry.state.${key};
-          inherit (backing) claim hostPath readOnly;
-        }
-        // lib.optionalAttrs (backing.hostPath != null) {
-          hostPathType =
-            if lib.elem key entry.mayStartEmpty then "DirectoryOrCreate" else "Directory";
-        })
-      w.state;
+  stateOf =
+    entry: w:
+    lib.mapAttrs (
+      key: backing:
+      {
+        mountPath = entry.state.${key};
+        inherit (backing) claim hostPath readOnly;
+      }
+      // lib.optionalAttrs (backing.hostPath != null) {
+        hostPathType = if lib.elem key entry.mayStartEmpty then "DirectoryOrCreate" else "Directory";
+      }
+    ) w.state;
 
   # THE COMMAND LINE, in three parts and one order. The catalogue holds the flags the software
   # always takes AND the positional words it must end with; a declaration's own arguments go
@@ -87,7 +87,8 @@ let
   # An application whose privileges are NOT ESTABLISHED renders no securityContext at all -- not an
   # empty one, and not a guessed one. That is the difference between "we know it needs nothing" and
   # "nobody has looked", and only the first is safe to enforce on a running pod.
-  securityOf = entry:
+  securityOf =
+    entry:
     lib.optionalAttrs (entry.privileges != null) {
       security =
         lib.optionalAttrs (!entry.privileges.escalates) { allowPrivilegeEscalation = false; }
@@ -99,47 +100,76 @@ let
   # rounding error on one box and the whole box on another. Only cpu and memory, because everything
   # else a container can request -- a device plugin's resource name above all -- is the NAME of
   # something a particular cluster installed, and this repository writes no fleet facts down.
-  resourcesOf = w:
+  resourcesOf =
+    w:
     let
-      pick = field: lib.filterAttrs (_: v: v != null) {
-        cpu = w.resources.cpu.${field};
-        memory = w.resources.memory.${field};
-      };
+      pick =
+        field:
+        lib.filterAttrs (_: v: v != null) {
+          cpu = w.resources.cpu.${field};
+          memory = w.resources.memory.${field};
+        };
     in
-    { requests = pick "request"; limits = pick "limit"; };
+    {
+      requests = pick "request";
+      limits = pick "limit";
+    };
 
   # Prove the backing is writable before the process starts, for the directories the catalogue says
   # need it. It runs the APP'S OWN IMAGE -- a probe compiled against a different build is a probe
   # of something else -- and mounts only the volumes it is meant to touch, which is why the mount
   # keys come from the catalogue rather than from a hand-written list that could name any of them.
-  probeScriptFor = entry:
-    "set -e; " + lib.concatMapStringsSep " "
-      (key:
-        let path = entry.state.${key}; in
-        "t=${path}/.nixshare-write-probe; touch \"$t\"; rm -f \"$t\"; echo 'writable: ${path}';")
-      entry.writeProbe;
+  probeScriptFor =
+    entry:
+    "set -e; "
+    + lib.concatMapStringsSep " " (
+      key:
+      let
+        path = entry.state.${key};
+      in
+      "t=${path}/.nixshare-write-probe; touch \"$t\"; rm -f \"$t\"; echo 'writable: ${path}';"
+    ) entry.writeProbe;
 
-  initOf = entry: w:
+  initOf =
+    entry: w:
     lib.optionals (entry.writeProbe != [ ]) [
       {
         name = "write-probe";
         image = imageOf entry w;
-        command = [ "/bin/sh" "-c" (probeScriptFor entry) ];
-        mounts = lib.listToAttrs
-          (map (key: lib.nameValuePair key [{ mountPath = entry.state.${key}; }]) entry.writeProbe);
+        command = [
+          "/bin/sh"
+          "-c"
+          (probeScriptFor entry)
+        ];
+        mounts = lib.listToAttrs (
+          map (key: lib.nameValuePair key [ { mountPath = entry.state.${key}; } ]) entry.writeProbe
+        );
       }
     ];
 
   # A credential the catalogue names and a Secret the declaration names, meeting at the variable
   # the process actually reads. Nothing here can carry a secret's CONTENT, which is what makes a
   # declaration written against this module safe to publish.
-  credentialsOf = w:
-    lib.mapAttrs (_: c: { inherit (c) secret; env = c.keys; }) w.credentials;
+  credentialsOf =
+    w:
+    lib.mapAttrs (_: c: {
+      inherit (c) secret;
+      env = c.keys;
+    }) w.credentials;
 
   # Whole Secrets, loaded wholesale, for the ones this repository does not catalogue -- a
   # deployment's own additions rather than anything the software demands.
-  extraSecretsOf = w:
-    lib.listToAttrs (map (s: lib.nameValuePair s { secret = s; envFrom = true; }) w.envFromSecrets);
+  extraSecretsOf =
+    w:
+    lib.listToAttrs (
+      map (
+        s:
+        lib.nameValuePair s {
+          secret = s;
+          envFrom = true;
+        }
+      ) w.envFromSecrets
+    );
 
   # Variables THIS DEPLOYMENT adds out of Secrets the catalogue knows nothing about, named one by
   # one. The middle term between `credentials` (the catalogue says the software reads it) and
@@ -150,10 +180,11 @@ let
   # DECLARED PER VARIABLE, REGROUPED PER SECRET. A variable is what a process reads and is the unit
   # somebody actually knows; a Secret reference is how a pod spec spells it, and that regrouping is
   # this module's job rather than the declaration's.
-  secretEnvOf = w:
-    lib.mapAttrs
-      (_: pairs: { env = lib.listToAttrs (map (p: lib.nameValuePair p.name p.value.key) pairs); })
-      (lib.groupBy (p: p.value.secret) (lib.mapAttrsToList lib.nameValuePair w.secretEnv));
+  secretEnvOf =
+    w:
+    lib.mapAttrs (_: pairs: {
+      env = lib.listToAttrs (map (p: lib.nameValuePair p.name p.value.key) pairs);
+    }) (lib.groupBy (p: p.value.secret) (lib.mapAttrsToList lib.nameValuePair w.secretEnv));
 
   secretsOf = w: credentialsOf w // extraSecretsOf w // secretEnvOf w;
 
@@ -161,8 +192,11 @@ let
   # replaces only the fields whose legacy public shapes are intentionally not the factory's common
   # ones: state, role-shaped credentials, nested resources, the write-probe init, positional-tail
   # argument ordering, and this catalogue's established privilege record.
-  mkApp = x:
-    let inherit (x) app entry w; in
+  mkApp =
+    x:
+    let
+      inherit (x) app entry w;
+    in
     app
     // {
       state = stateOf entry w;
@@ -177,75 +211,108 @@ let
 
   # ── Assertions ────────────────────────────────────────────────────────────────────────────────
 
-  stateAssertions = workloads: lib.concatMap
-    (x:
-      let inherit (x) name w entry; in
+  stateAssertions =
+    workloads:
+    lib.concatMap (
+      x:
+      let
+        inherit (x) name w entry;
+      in
       [
         {
           assertion = lib.attrNames w.state == lib.attrNames entry.state;
           message =
             "nixshare: application `${name}` must back every directory it writes, and backs "
-            + (if w.state == { } then "none" else lib.concatMapStringsSep ", " (k: "`${k}`") (lib.attrNames w.state))
+            + (
+              if w.state == { } then
+                "none"
+              else
+                lib.concatMapStringsSep ", " (k: "`${k}`") (lib.attrNames w.state)
+            )
             + ". It writes: "
-            + (if entry.state == { } then "nothing"
-            else lib.concatStringsSep ", " (lib.mapAttrsToList (k: p: "`${k}` at ${p}") entry.state))
+            + (
+              if entry.state == { } then
+                "nothing"
+              else
+                lib.concatStringsSep ", " (lib.mapAttrsToList (k: p: "`${k}` at ${p}") entry.state)
+            )
             + ".";
         }
         {
-          assertion = lib.all
-            (backing: (backing.claim == null) != (backing.hostPath == null))
-            (lib.attrValues w.state);
+          assertion = lib.all (backing: (backing.claim == null) != (backing.hostPath == null)) (
+            lib.attrValues w.state
+          );
           message =
             "nixshare: application `${name}` must back each directory with EITHER an existing claim OR a "
             + "node path, never both and never neither. A directory with no backing is a pod's own "
             + "filesystem, discarded on the next restart -- which for everything catalogued here is "
             + "the whole of what the application was holding.";
         }
-      ])
-    workloads;
+      ]
+    ) workloads;
 
-  credentialAssertions = workloads: lib.concatMap
-    (x:
-      let inherit (x) name w entry; in
+  credentialAssertions =
+    workloads:
+    lib.concatMap (
+      x:
+      let
+        inherit (x) name w entry;
+      in
       [
         {
           assertion = lib.attrNames w.credentials == lib.attrNames entry.credentials;
           message =
             "nixshare: application `${name}` must be given every credential it reads, and was given "
-            + (if w.credentials == { } then "none" else lib.concatMapStringsSep ", " (k: "`${k}`") (lib.attrNames w.credentials))
+            + (
+              if w.credentials == { } then
+                "none"
+              else
+                lib.concatMapStringsSep ", " (k: "`${k}`") (lib.attrNames w.credentials)
+            )
             + ". It reads: "
-            + (if entry.credentials == { } then "none"
-            else
-              lib.concatStringsSep ", " (lib.mapAttrsToList
-                (k: vars: "`${k}` (${lib.concatStringsSep ", " vars})")
-                entry.credentials))
+            + (
+              if entry.credentials == { } then
+                "none"
+              else
+                lib.concatStringsSep ", " (
+                  lib.mapAttrsToList (k: vars: "`${k}` (${lib.concatStringsSep ", " vars})") entry.credentials
+                )
+            )
             + ". A credential nothing supplies is not a smaller deployment; it is one that starts "
             + "with the door open.";
         }
       ]
-      ++ lib.mapAttrsToList
-        (bundle: c: {
-          assertion = !(entry.credentials ? ${bundle})
+      ++ lib.mapAttrsToList (bundle: c: {
+        assertion =
+          !(entry.credentials ? ${bundle})
           || sorted (lib.attrNames c.keys) == sorted entry.credentials.${bundle};
-          message =
-            "nixshare: application `${name}` must map exactly the variables its `${bundle}` credential "
-            + "is read from, and maps "
-            + (if c.keys == { } then "none" else lib.concatMapStringsSep ", " (k: "`${k}`") (sorted (lib.attrNames c.keys)))
-            + ". It reads: "
-            + lib.concatMapStringsSep ", " (v: "`${v}`") (sorted (entry.credentials.${bundle} or [ ]))
-            + ". A variable the process never reads is a key handed out for nothing, and a missing "
-            + "one fails at the first request rather than at eval.";
-        })
-        w.credentials)
-    workloads;
+        message =
+          "nixshare: application `${name}` must map exactly the variables its `${bundle}` credential "
+          + "is read from, and maps "
+          + (
+            if c.keys == { } then
+              "none"
+            else
+              lib.concatMapStringsSep ", " (k: "`${k}`") (sorted (lib.attrNames c.keys))
+          )
+          + ". It reads: "
+          + lib.concatMapStringsSep ", " (v: "`${v}`") (sorted (entry.credentials.${bundle} or [ ]))
+          + ". A variable the process never reads is a key handed out for nothing, and a missing "
+          + "one fails at the first request rather than at eval.";
+      }) w.credentials
+    ) workloads;
 
   # WHETHER SLEEPING IS SAFE IS KNOWLEDGE; whether it is WANTED is a deployment's call. So this is
   # the one scaling question that refuses rather than warns: for two of the three applications
   # catalogued here, zero replicas does not mean "idle", it means "not doing the thing it exists to
   # do", and no wake front fixes that because nothing that needs them speaks HTTP to a proxy.
-  idleAssertions = workloads: map
-    (x:
-      let inherit (x) name w entry; in
+  idleAssertions =
+    workloads:
+    map (
+      x:
+      let
+        inherit (x) name w entry;
+      in
       {
         assertion = w.scaling != "scale-to-zero" || entry.mayIdle;
         message =
@@ -253,30 +320,37 @@ let
           + "It is not a workload that sits still between requests: at zero replicas the work it "
           + "exists to do simply stops, and a wake front cannot help because what needs it does not "
           + "arrive as an HTTP request somebody is holding.";
-      })
-    workloads;
+      }
+    ) workloads;
 
-  secretNameAssertions = workloads: map
-    (x:
-      let inherit (x) name w; in
+  secretNameAssertions =
+    workloads:
+    map (
+      x:
+      let
+        inherit (x) name w;
+      in
       {
         assertion = lib.intersectLists (lib.attrNames w.credentials) w.envFromSecrets == [ ];
         message =
           "nixshare: application `${name}` names one Secret twice -- as a catalogued credential and "
           + "again as a wholesale `envFromSecrets` load ("
-          + lib.concatMapStringsSep ", " (k: "`${k}`")
-            (lib.intersectLists (lib.attrNames w.credentials) w.envFromSecrets)
+          + lib.concatMapStringsSep ", " (k: "`${k}`") (
+            lib.intersectLists (lib.attrNames w.credentials) w.envFromSecrets
+          )
           + "). The second definition would silently replace the first, so the named variables would "
           + "quietly become whatever the Secret happens to contain.";
-      })
-    workloads;
+      }
+    ) workloads;
 
   # A Secret reaches the pod under ONE reference or the module silently keeps the last definition of
   # it: the grammar keys its secrets by a local name, and this module builds those keys from three
   # different places -- a catalogued credential's bundle name, a wholesale load's Secret name, and
   # a `secretEnv` entry's Secret name. Two of them landing on one key is not a merge.
-  secretEnvNameAssertions = workloads: map
-    (x:
+  secretEnvNameAssertions =
+    workloads:
+    map (
+      x:
       let
         inherit (x) name w;
         keyed = lib.unique (lib.mapAttrsToList (_: e: e.secret) w.secretEnv);
@@ -290,42 +364,52 @@ let
           + " in `secretEnv` and again as a catalogued credential or a wholesale `envFromSecrets` "
           + "load. One reference would silently replace the other, so the variables somebody wrote "
           + "down would quietly become whichever definition happened to win.";
-      })
-    workloads;
+      }
+    ) workloads;
 
   # `secretEnv` is for what this DEPLOYMENT adds. A variable the catalogue already says the software
   # reads has an owner, and it is not the declaration: redefining it there is a deployment deciding
   # what the process reads its root credential out of, which is the half this repository holds.
-  secretEnvVarAssertions = workloads: lib.concatMap
-    (x:
+  secretEnvVarAssertions =
+    workloads:
+    lib.concatMap (
+      x:
       let
         inherit (x) name w entry;
         catalogued = lib.concatLists (lib.attrValues entry.credentials);
         clash = lib.intersectLists (lib.attrNames w.secretEnv) catalogued;
       in
-      [{
-        assertion = clash == [ ];
-        message =
-          "nixshare: application `${name}` adds "
-          + lib.concatMapStringsSep ", " (k: "`${k}`") clash
-          + " through `secretEnv`, and the catalogue already says the application reads it as one "
-          + "of its own credentials. That variable arrives through `credentials`, where the "
-          + "catalogue can check that every one the process reads is supplied and no other is.";
-      }])
-    workloads;
+      [
+        {
+          assertion = clash == [ ];
+          message =
+            "nixshare: application `${name}` adds "
+            + lib.concatMapStringsSep ", " (k: "`${k}`") clash
+            + " through `secretEnv`, and the catalogue already says the application reads it as one "
+            + "of its own credentials. That variable arrives through `credentials`, where the "
+            + "catalogue can check that every one the process reads is supplied and no other is.";
+        }
+      ]
+    ) workloads;
 
   # A warning is `{ when; message; }` -- the renderer decides whether to print it, so the condition
   # travels with the text rather than being applied here.
-  warnings = workloads: lib.concatMap
-    (x:
-      let inherit (x) name w; in
-      [{
-        when = w.scaling == "scale-to-zero" && w.wake == null;
-        message =
-          "nixshare: application `${name}` is declared scale-to-zero with no wake front, so nothing "
-          + "brings it back. At zero replicas that is not an idle workload, it is an unreachable one.";
-      }])
-    workloads;
+  warnings =
+    workloads:
+    lib.concatMap (
+      x:
+      let
+        inherit (x) name w;
+      in
+      [
+        {
+          when = w.scaling == "scale-to-zero" && w.wake == null;
+          message =
+            "nixshare: application `${name}` is declared scale-to-zero with no wake front, so nothing "
+            + "brings it back. At zero replicas that is not an idle workload, it is an unreachable one.";
+        }
+      ]
+    ) workloads;
 
   commonOptions = {
     enable = lib.mkOption {
@@ -398,7 +482,11 @@ let
     };
 
     exposure = lib.mkOption {
-      type = lib.types.enum [ "internal" "nb" "public" ];
+      type = lib.types.enum [
+        "internal"
+        "nb"
+        "public"
+      ];
       default = "internal";
       description = ''
         Who can reach it, as a CLASS rather than an address. Defaults to the closed answer, and for
@@ -408,7 +496,10 @@ let
     };
 
     scaling = lib.mkOption {
-      type = lib.types.enum [ "always" "scale-to-zero" ];
+      type = lib.types.enum [
+        "always"
+        "scale-to-zero"
+      ];
       default = "always";
       description = ''
         Whether the workload may idle to zero replicas.
@@ -420,7 +511,12 @@ let
     };
 
     wake = lib.mkOption {
-      type = lib.types.nullOr (lib.types.enum [ "keda" "sablier" ]);
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "keda"
+          "sablier"
+        ]
+      );
       default = null;
       description = ''
         Which front wakes it from zero. Meaningless unless `scaling = "scale-to-zero"`, and its
@@ -439,30 +535,32 @@ let
         pointed at a directory that does not exist yet is a fact about the software, and the
         catalogue answers it. Every wrong answer to that question is silent.
       '';
-      type = lib.types.attrsOf (lib.types.submodule {
-        options = {
-          claim = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = ''
-              An existing PersistentVolumeClaim, by name. Nothing here creates one -- which for this
-              repository's subject is the point rather than a limitation: a freshly provisioned
-              claim is an EMPTY directory, and for two of the three applications catalogued here an
-              empty directory is not a fresh start but a destroyed identity.
-            '';
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            claim = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = ''
+                An existing PersistentVolumeClaim, by name. Nothing here creates one -- which for this
+                repository's subject is the point rather than a limitation: a freshly provisioned
+                claim is an EMPTY directory, and for two of the three applications catalogued here an
+                empty directory is not a fresh start but a destroyed identity.
+              '';
+            };
+            hostPath = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "A directory on the node. Pins the workload to whichever node holds it.";
+            };
+            readOnly = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Whether the mount is read-only.";
+            };
           };
-          hostPath = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "A directory on the node. Pins the workload to whichever node holds it.";
-          };
-          readOnly = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = "Whether the mount is read-only.";
-          };
-        };
-      });
+        }
+      );
     };
 
     credentials = lib.mkOption {
@@ -473,28 +571,32 @@ let
         names the Secret and the key inside it. Neither half can supply the other's, and a missing
         one is an eval error rather than an application that comes up with no credential at all.
       '';
-      type = lib.types.attrsOf (lib.types.submodule ({ name, ... }: {
-        options = {
-          secret = lib.mkOption {
-            type = lib.types.str;
-            default = name;
-            description = ''
-              NAME of an existing Secret. Named rather than carried: nothing in this repository can
-              hold a secret's contents, which is what makes a declaration written here publishable.
-            '';
-          };
-          keys = lib.mkOption {
-            type = lib.types.attrsOf lib.types.str;
-            default = { };
-            example = lib.literalExpression ''{ EXAMPLE_ACCESS_KEY = "access-key"; }'';
-            description = ''
-              `<VARIABLE> = "<key in the Secret>"`, for exactly the variables the catalogue says
-              this credential is read from. More or fewer is an eval error: a variable the process
-              never reads is a key handed out for nothing.
-            '';
-          };
-        };
-      }));
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { name, ... }: {
+            options = {
+              secret = lib.mkOption {
+                type = lib.types.str;
+                default = name;
+                description = ''
+                  NAME of an existing Secret. Named rather than carried: nothing in this repository can
+                  hold a secret's contents, which is what makes a declaration written here publishable.
+                '';
+              };
+              keys = lib.mkOption {
+                type = lib.types.attrsOf lib.types.str;
+                default = { };
+                example = lib.literalExpression ''{ EXAMPLE_ACCESS_KEY = "access-key"; }'';
+                description = ''
+                  `<VARIABLE> = "<key in the Secret>"`, for exactly the variables the catalogue says
+                  this credential is read from. More or fewer is an eval error: a variable the process
+                  never reads is a key handed out for nothing.
+                '';
+              };
+            };
+          }
+        )
+      );
     };
 
     env = lib.mkOption {
@@ -533,18 +635,20 @@ let
         still does not justify loading a Secret wholesale. Naming a variable the catalogue already
         holds is an eval error: that one arrives through `credentials`, where it is checked.
       '';
-      type = lib.types.attrsOf (lib.types.submodule {
-        options = {
-          secret = lib.mkOption {
-            type = lib.types.str;
-            description = "NAME of an existing Secret. Named rather than carried, exactly like `credentials`.";
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            secret = lib.mkOption {
+              type = lib.types.str;
+              description = "NAME of an existing Secret. Named rather than carried, exactly like `credentials`.";
+            };
+            key = lib.mkOption {
+              type = lib.types.str;
+              description = "Key inside that Secret whose value this variable takes.";
+            };
           };
-          key = lib.mkOption {
-            type = lib.types.str;
-            description = "Key inside that Secret whose value this variable takes.";
-          };
-        };
-      });
+        }
+      );
     };
 
     resources = lib.mkOption {
@@ -675,7 +779,8 @@ let
 
       extend = mkApp;
 
-      assertions = workloads:
+      assertions =
+        workloads:
         stateAssertions workloads
         ++ credentialAssertions workloads
         ++ idleAssertions workloads

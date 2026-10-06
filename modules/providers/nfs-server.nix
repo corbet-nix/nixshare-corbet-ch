@@ -52,9 +52,9 @@ let
   # semantics-preserving. Explicit descendant declarations are skipped by the
   # collapse loop and applied afterward, so they keep their own options without
   # being toggled off in between.
-  crossmntTrees = lib.attrNames (lib.filterAttrs
-    (_: val: builtins.elem "crossmnt" (lib.splitString "," val))
-    cfg.sharenfs);
+  crossmntTrees = lib.attrNames (
+    lib.filterAttrs (_: val: builtins.elem "crossmnt" (lib.splitString "," val)) cfg.sharenfs
+  );
   declaredTrees = lib.attrNames cfg.sharenfs;
 
   collapseInheritedCrossmntExports = lib.optionalString (crossmntTrees != [ ]) ''
@@ -103,11 +103,15 @@ let
   # string) precisely because a value emitted by `escapeShellArg` is only
   # safe as a whole shell token by itself -- embedding it inside another
   # quoted string would not carry the same guarantee.
-  applyScript = collapseInheritedCrossmntExports + lib.concatStringsSep "\n" (lib.mapAttrsToList
-    (tree: val:
-      "zfs set sharenfs=${lib.escapeShellArg val} ${lib.escapeShellArg tree} || echo >&2 ${lib.escapeShellArg "nfs-shares: ${tree} not ready, keeping persisted sharenfs"}"
+  applyScript =
+    collapseInheritedCrossmntExports
+    + lib.concatStringsSep "\n" (
+      lib.mapAttrsToList (
+        tree: val:
+        "zfs set sharenfs=${lib.escapeShellArg val} ${lib.escapeShellArg tree} || echo >&2 ${lib.escapeShellArg "nfs-shares: ${tree} not ready, keeping persisted sharenfs"}"
+      ) cfg.sharenfs
     )
-    cfg.sharenfs) + "\nzfs share -a || true\n";
+    + "\nzfs share -a || true\n";
 in
 {
   options.nixshare.server.nfs = {
@@ -229,7 +233,10 @@ in
 
     trustedInterfaces = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ "br0" "tailscale0" ];
+      default = [
+        "br0"
+        "tailscale0"
+      ];
       description = ''
         Interfaces the firewall opens NFS (tcp/2049) on. NFS must NEVER
         reach an untrusted network -- restricting to these interfaces is
@@ -245,19 +252,17 @@ in
     # above for the full reasoning. This is the type-level/eval-time half
     # of the fix; `applyScript`'s `lib.escapeShellArg` on `tree` is the
     # other half, and both exist deliberately (defence in depth).
-    assertions = lib.mapAttrsToList
-      (tree: _: {
-        assertion = safeZfsTreeName tree;
-        message = ''
-          nixshare.server.nfs.sharenfs."${tree}" is not a safe ZFS dataset
-          name -- it must match [A-Za-z0-9_.:/-]+. ZFS itself permits other
-          characters (including spaces), but this module inlines the name
-          into a root shell script (nfs-shares-apply.service), so anything
-          outside that class is refused here rather than risked
-          downstream.
-        '';
-      })
-      cfg.sharenfs;
+    assertions = lib.mapAttrsToList (tree: _: {
+      assertion = safeZfsTreeName tree;
+      message = ''
+        nixshare.server.nfs.sharenfs."${tree}" is not a safe ZFS dataset
+        name -- it must match [A-Za-z0-9_.:/-]+. ZFS itself permits other
+        characters (including spaces), but this module inlines the name
+        into a root shell script (nfs-shares-apply.service), so anything
+        outside that class is refused here rather than risked
+        downstream.
+      '';
+    }) cfg.sharenfs;
 
     # Just the kernel nfsd -- NO /etc/exports. The shares live in the pool
     # as ZFS `sharenfs` properties (applied by nfs-shares-apply below); the
@@ -276,10 +281,16 @@ in
     # tolerant (a not-yet-imported pool keeps its persisted property).
     systemd.services.nfs-shares-apply = {
       description = "Apply the nixshare.server.nfs.sharenfs matrix onto the pool (self-describing NFS shares)";
-      after = [ "nfs-server.service" "zfs-mount.service" ];
+      after = [
+        "nfs-server.service"
+        "zfs-mount.service"
+      ];
       requires = [ "nfs-server.service" ];
       wantedBy = [ "multi-user.target" ];
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
       path = [ config.boot.zfs.package ];
       script = applyScript;
     };

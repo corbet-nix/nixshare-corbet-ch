@@ -39,11 +39,23 @@
 #      manual "polkit password + sudo umount -f -l" recovery this replaces.
 #   5. `systemctl reset-failed` the unit as a courtesy (harmless if it
 #      never actually reached `failed`), then fire the configured alert.
-{ lib, writeShellApplication, jq, systemd, util-linux, coreutils }:
+{
+  lib,
+  writeShellApplication,
+  jq,
+  systemd,
+  util-linux,
+  coreutils,
+}:
 
 writeShellApplication {
   name = "nixshare-watchdog";
-  runtimeInputs = [ jq systemd util-linux coreutils ];
+  runtimeInputs = [
+    jq
+    systemd
+    util-linux
+    coreutils
+  ];
   text = ''
     # nixshare-watchdog -- see pkgs/nixshare-watchdog.nix and README.md
     # "How the watchdog works" for the full explanation.

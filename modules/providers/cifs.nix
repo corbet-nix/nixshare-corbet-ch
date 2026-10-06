@@ -15,9 +15,12 @@ let
 
   cifsShares = filterAttrs (_: s: s.protocol == "cifs") cfg.shares;
 
-  opt = s: key: default: s.cacheSettings.${key} or default;
+  opt =
+    s: key: default:
+    s.cacheSettings.${key} or default;
 
-  mkOptionsString = s:
+  mkOptionsString =
+    s:
     let
       vers = opt s "vers" "3.1.1";
       # "strict" is the kernel default and the safest choice for a share
@@ -32,9 +35,7 @@ let
         "_netdev"
         "nofail" # a share outage must never block boot/login -- see README problem statement
       ]
-      ++ (if s.credentialsFile != null
-      then [ "credentials=${s.credentialsFile}" ]
-      else [ "guest" ]);
+      ++ (if s.credentialsFile != null then [ "credentials=${s.credentialsFile}" ] else [ "guest" ]);
     in
     concatStringsSep "," (base ++ s.extraOptions);
 
@@ -47,29 +48,25 @@ in
     # from its cifs-provider wrapper.
     nixshare.providers.cifs.archPackages = [ "cifs-utils" ];
 
-    systemd.mounts = mapAttrsToList
-      (_: s: {
-        what = "//${s.peer}/${s.remotePath}";
-        where = s.mountpoint;
-        type = "cifs";
-        options = mkOptionsString s;
-        mountConfig = {
-          # See modules/providers/nfs.nix's identical comment: this is
-          # ordinary systemd-driven teardown, a different mechanism from
-          # the watchdog's proactive `umount -f -l` on a stuck ESTABLISH.
-          LazyUnmount = true;
-          TimeoutSec = "${toString cfg.establishTimeoutSec}s";
-        };
-        unitConfig.StartLimitIntervalSec = 0;
-      })
-      cifsShares;
+    systemd.mounts = mapAttrsToList (_: s: {
+      what = "//${s.peer}/${s.remotePath}";
+      where = s.mountpoint;
+      type = "cifs";
+      options = mkOptionsString s;
+      mountConfig = {
+        # See modules/providers/nfs.nix's identical comment: this is
+        # ordinary systemd-driven teardown, a different mechanism from
+        # the watchdog's proactive `umount -f -l` on a stuck ESTABLISH.
+        LazyUnmount = true;
+        TimeoutSec = "${toString cfg.establishTimeoutSec}s";
+      };
+      unitConfig.StartLimitIntervalSec = 0;
+    }) cifsShares;
 
-    systemd.automounts = mapAttrsToList
-      (_: s: {
-        where = s.mountpoint;
-        wantedBy = [ "multi-user.target" ];
-        automountConfig.TimeoutIdleSec = toString s.automountIdleTimeoutSec;
-      })
-      cifsShares;
+    systemd.automounts = mapAttrsToList (_: s: {
+      where = s.mountpoint;
+      wantedBy = [ "multi-user.target" ];
+      automountConfig.TimeoutIdleSec = toString s.automountIdleTimeoutSec;
+    }) cifsShares;
   };
 }

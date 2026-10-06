@@ -29,10 +29,19 @@
     };
   };
 
-  outputs = { self, nixpkgs, nixidy, nixk3s }:
+  outputs =
+    {
+      self,
+      nixpkgs,
+      nixidy,
+      nixk3s,
+    }:
     let
       lib = nixpkgs.lib;
-      supportedSystems = [ "x86_64-linux" "aarch64-linux" ];
+      supportedSystems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       forAllSystems = lib.genAttrs supportedSystems;
       pkgsFor = system: import nixpkgs { inherit system; };
     in
@@ -101,15 +110,19 @@
       # The catalogue, exposed so a consumer can inspect or validate it without re-reading the file.
       lib.applications = (import ./lib/applications.nix { }).applications;
 
-      packages = forAllSystems (system:
-        let pkgs = pkgsFor system; in
+      packages = forAllSystems (
+        system:
+        let
+          pkgs = pkgsFor system;
+        in
         {
           nixshare-watchdog = pkgs.callPackage ./pkgs/nixshare-watchdog.nix { };
           nixshare-health = pkgs.callPackage ./pkgs/nixshare-health.nix { };
           default = self.packages.${system}.nixshare-watchdog;
-        });
+        }
+      );
 
-      formatter = forAllSystems (system: (pkgsFor system).nixpkgs-fmt);
+      formatter = forAllSystems (system: (pkgsFor system).nixfmt-rfc-style);
 
       # ---------------------------------------------------------------
       # Regression guard for the sharenfs dataset-name shell-injection
@@ -164,31 +177,40 @@
       # there so `system.build.toplevel` evaluates without tripping the
       # unrelated assertions every bare NixOS config carries.
       # ---------------------------------------------------------------
-      checks = forAllSystems (system:
+      checks = forAllSystems (
+        system:
         let
           pkgs = pkgsFor system;
 
-          mkNfsServerEval = sharenfs: lib.nixosSystem {
-            inherit system;
-            modules = [
-              ./modules/providers/nfs-server.nix
-              {
-                fileSystems."/" = { device = "/dev/disk/by-label/nixos"; fsType = "ext4"; };
-                boot.loader.grub.device = "nodev";
-                nixshare.server.nfs = {
-                  enable = true;
-                  domain = "example.com";
-                  inherit sharenfs;
-                };
-              }
-            ];
-          };
+          mkNfsServerEval =
+            sharenfs:
+            lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./modules/providers/nfs-server.nix
+                {
+                  fileSystems."/" = {
+                    device = "/dev/disk/by-label/nixos";
+                    fsType = "ext4";
+                  };
+                  boot.loader.grub.device = "nodev";
+                  nixshare.server.nfs = {
+                    enable = true;
+                    domain = "example.com";
+                    inherit sharenfs;
+                  };
+                }
+              ];
+            };
 
           # ---- layer (a): the eval-time assertion -----------------------
-          goodEval = builtins.tryEval
-            (mkNfsServerEval { "solid/shares/example" = "rw=@100.64.99.0/24"; }).config.system.build.toplevel;
-          badEval = builtins.tryEval
-            (mkNfsServerEval { "solid/shares/example; rm -rf /" = "rw=@100.64.99.0/24"; }).config.system.build.toplevel;
+          goodEval =
+            builtins.tryEval
+              (mkNfsServerEval { "solid/shares/example" = "rw=@100.64.99.0/24"; }).config.system.build.toplevel;
+          badEval =
+            builtins.tryEval
+              (mkNfsServerEval { "solid/shares/example; rm -rf /" = "rw=@100.64.99.0/24"; })
+              .config.system.build.toplevel;
 
           # ---- layer (b): the rendered applyScript text -----------------
           # A hostile dataset name combining a `;` (command separator)
@@ -200,7 +222,8 @@
           hostileVal = "rw=@100.64.99.0/24";
 
           renderedScript =
-            (mkNfsServerEval { "${hostileTree}" = hostileVal; }).config.systemd.services.nfs-shares-apply.script;
+            (mkNfsServerEval { "${hostileTree}" = hostileVal; })
+            .config.systemd.services.nfs-shares-apply.script;
 
           # Independently reconstructed expected rendering -- same shape
           # applyScript is documented to produce, built with nixpkgs' own
@@ -248,7 +271,10 @@
               ./modules/nixos/cifs.nix
               ./modules/nixos/fscache.nix
               {
-                fileSystems."/" = { device = "/dev/disk/by-label/nixos"; fsType = "ext4"; };
+                fileSystems."/" = {
+                  device = "/dev/disk/by-label/nixos";
+                  fsType = "ext4";
+                };
                 boot.loader.grub.device = "nodev";
                 nixshare = {
                   enable = true;
@@ -274,8 +300,10 @@
           };
 
           clientContractOk =
-            lib.all (package: lib.elem package clientEval.config.nixshare.archPackages)
-              [ "nfs-utils" "cifs-utils" ]
+            lib.all (package: lib.elem package clientEval.config.nixshare.archPackages) [
+              "nfs-utils"
+              "cifs-utils"
+            ]
             && !lib.elem "cachefilesd" clientEval.config.nixshare.archPackages
             && lib.elem "cachefilesd" clientEval.config.nixshare.aurPackages
             && clientEval.config.boot.supportedFilesystems ? nfs
@@ -296,7 +324,10 @@
               ./modules/system-manager/cifs.nix
               ./modules/system-manager/fscache.nix
               {
-                fileSystems."/" = { device = "/dev/disk/by-label/nixos"; fsType = "ext4"; };
+                fileSystems."/" = {
+                  device = "/dev/disk/by-label/nixos";
+                  fsType = "ext4";
+                };
                 boot.loader.grub.device = "nodev";
                 nixshare = {
                   enable = true;
@@ -323,14 +354,14 @@
           };
 
           systemManagerContractOk =
-            lib.all (package: lib.elem package systemManagerClientEval.config.nixshare.archPackages)
-              [ "nfs-utils" "cifs-utils" ]
+            lib.all (package: lib.elem package systemManagerClientEval.config.nixshare.archPackages) [
+              "nfs-utils"
+              "cifs-utils"
+            ]
             && !lib.elem "cachefilesd" systemManagerClientEval.config.nixshare.archPackages
             && lib.elem "cachefilesd" systemManagerClientEval.config.nixshare.aurPackages
-            && lib.elem "host-packages.service"
-              systemManagerClientEval.config.systemd.services.nixshare-package-ownership.after
-            && lib.elem "nixshare-package-ownership.service"
-              systemManagerClientEval.config.systemd.services.nixshare-cachefilesd-reconcile.requires;
+            && lib.elem "host-packages.service" systemManagerClientEval.config.systemd.services.nixshare-package-ownership.after
+            && lib.elem "nixshare-package-ownership.service" systemManagerClientEval.config.systemd.services.nixshare-cachefilesd-reconcile.requires;
 
           # ---- the syncthing peer -------------------------------------
           # Deliberately evaluated with NO shares and NO provider modules
@@ -340,17 +371,25 @@
           # never use. The share-less fixture is what proves that -- it
           # would fail outright if the option had been wired through any
           # provider-shaped machinery.
-          mkSyncthingEval = enable: lib.nixosSystem {
-            inherit system;
-            modules = [
-              ./modules/core.nix
-              {
-                fileSystems."/" = { device = "/dev/disk/by-label/nixos"; fsType = "ext4"; };
-                boot.loader.grub.device = "nodev";
-                nixshare = { enable = true; syncthing.enable = enable; };
-              }
-            ];
-          };
+          mkSyncthingEval =
+            enable:
+            lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./modules/core.nix
+                {
+                  fileSystems."/" = {
+                    device = "/dev/disk/by-label/nixos";
+                    fsType = "ext4";
+                  };
+                  boot.loader.grub.device = "nodev";
+                  nixshare = {
+                    enable = true;
+                    syncthing.enable = enable;
+                  };
+                }
+              ];
+            };
 
           syncthingOn = (mkSyncthingEval true).config.nixshare;
           syncthingOff = (mkSyncthingEval false).config.nixshare;
@@ -368,7 +407,10 @@
           healthPackage = pkgs.callPackage ./pkgs/nixshare-health.nix { };
           healthResetBehaviorFixture = pkgs.writeShellApplication {
             name = "nixshare-health-reset-behavior-fixture";
-            runtimeInputs = [ pkgs.coreutils pkgs.gawk ];
+            runtimeInputs = [
+              pkgs.coreutils
+              pkgs.gawk
+            ];
             text = ''
               ${builtins.readFile ./pkgs/nixshare-health-reset.sh}
               ${builtins.readFile ./tests/nixshare-health-reset-fixture.sh}
@@ -385,15 +427,21 @@
         in
         {
           nixshare-sharenfs-injection-guard =
-            if goodEval.success && !badEval.success && renderedScript == expectedScript && crossmntContractOk
-            then pkgs.runCommand "nixshare-sharenfs-injection-guard" { } "touch $out"
+            if
+              goodEval.success && !badEval.success && renderedScript == expectedScript && crossmntContractOk
+            then
+              pkgs.runCommand "nixshare-sharenfs-injection-guard" { } "touch $out"
             else
               throw ''
                 nixshare sharenfs injection guard FAILED:
                   (a) ordinary dataset name evaluated ok         = ${lib.boolToString goodEval.success} (expected true)
-                  (a) hostile dataset name rejected by assertion = ${lib.boolToString (!badEval.success)} (expected true)
+                  (a) hostile dataset name rejected by assertion = ${
+                    lib.boolToString (!badEval.success)
+                  } (expected true)
                   (b) rendered applyScript for a hostile name matches
-                      the independently-expected, fully-escaped text = ${lib.boolToString (renderedScript == expectedScript)} (expected true)
+                      the independently-expected, fully-escaped text = ${
+                        lib.boolToString (renderedScript == expectedScript)
+                      } (expected true)
                   (c) crossmnt rendering collapses inherited descendants
                       before restoring declarations = ${lib.boolToString crossmntContractOk} (expected true)
 
@@ -404,18 +452,20 @@
               '';
 
           nixshare-client-provider-contract =
-            if clientContractOk
-            then pkgs.runCommand "nixshare-client-provider-contract" { } "touch $out"
-            else throw "nixshare client provider contract FAILED";
+            if clientContractOk then
+              pkgs.runCommand "nixshare-client-provider-contract" { } "touch $out"
+            else
+              throw "nixshare client provider contract FAILED";
 
           nixshare-system-manager-provider-contract =
-            if systemManagerContractOk
-            then pkgs.runCommand "nixshare-system-manager-provider-contract" { } "touch $out"
-            else throw "nixshare system-manager provider contract FAILED";
+            if systemManagerContractOk then
+              pkgs.runCommand "nixshare-system-manager-provider-contract" { } "touch $out"
+            else
+              throw "nixshare system-manager provider contract FAILED";
 
           nixshare-syncthing-contract =
-            if syncthingContractOk
-            then pkgs.runCommand "nixshare-syncthing-contract" { } "touch $out"
+            if syncthingContractOk then
+              pkgs.runCommand "nixshare-syncthing-contract" { } "touch $out"
             else
               throw ''
                 nixshare syncthing contract FAILED:
@@ -429,60 +479,62 @@
           # must be present in the wrapper's own PATH.  A missing awk used to
           # let detection succeed and then abort reset-client after teardown
           # had begun, so checking only the first branch is not enough.
-          nixshare-health-clean-path-contract = pkgs.runCommand
-            "nixshare-health-clean-path-contract"
-            { }
-            ''
-              if ! grep -F ${lib.escapeShellArg (lib.getExe pkgs.bash)} \
-                ${healthPackage}/bin/nixshare-health >/dev/null; then
-                echo "rendered nixshare-health does not reference its Bash interpreter absolutely" >&2
-                exit 1
-              fi
-              if ! head -n 8 ${healthPackage}/bin/nixshare-health \
-                | grep -F ${lib.escapeShellArg "${pkgs.gawk}/bin"} >/dev/null; then
-                echo "rendered nixshare-health PATH does not contain gawk" >&2
-                exit 1
-              fi
-              if ! head -n 8 ${healthPackage}/bin/nixshare-health \
-                | grep -F ${lib.escapeShellArg "${pkgs.gnugrep}/bin"} >/dev/null; then
-                echo "rendered nixshare-health PATH does not contain gnugrep" >&2
-                exit 1
-              fi
-              if ! grep -F 'ls -U1 --color=never "$mp"' \
-                ${healthPackage}/bin/nixshare-health >/dev/null; then
-                echo "rendered nixshare-health does not use the names-only directory probe" >&2
-                exit 1
-              fi
-              if ! grep -F 'setpriv --reuid "$probe_uid" --regid "$probe_gid" --init-groups' \
-                ${healthPackage}/bin/nixshare-health >/dev/null; then
-                echo "rendered nixshare-health cannot probe a root-squashed share as its intended user" >&2
-                exit 1
-              fi
-              if grep -F 'ls -la "$mp"' ${healthPackage}/bin/nixshare-health >/dev/null; then
-                echo "rendered nixshare-health still recursively stats the mountpoint listing" >&2
-                exit 1
-              fi
-              if grep -F 'systemctl restart "$(unit_for "$mp")"' \
-                ${healthPackage}/bin/nixshare-health >/dev/null; then
-                echo "rendered nixshare-health still directly restarts mount units" >&2
-                exit 1
-              fi
-              if ! grep -F "trap 'exit 143' TERM" \
-                ${healthPackage}/bin/nixshare-health >/dev/null; then
-                echo "rendered nixshare-health can continue teardown after TERM" >&2
-                exit 1
-              fi
-              touch "$out"
-            '';
+          nixshare-health-clean-path-contract = pkgs.runCommand "nixshare-health-clean-path-contract" { } ''
+            if ! grep -F ${lib.escapeShellArg (lib.getExe pkgs.bash)} \
+              ${healthPackage}/bin/nixshare-health >/dev/null; then
+              echo "rendered nixshare-health does not reference its Bash interpreter absolutely" >&2
+              exit 1
+            fi
+            if ! head -n 8 ${healthPackage}/bin/nixshare-health \
+              | grep -F ${lib.escapeShellArg "${pkgs.gawk}/bin"} >/dev/null; then
+              echo "rendered nixshare-health PATH does not contain gawk" >&2
+              exit 1
+            fi
+            if ! head -n 8 ${healthPackage}/bin/nixshare-health \
+              | grep -F ${lib.escapeShellArg "${pkgs.gnugrep}/bin"} >/dev/null; then
+              echo "rendered nixshare-health PATH does not contain gnugrep" >&2
+              exit 1
+            fi
+            if ! grep -F 'ls -U1 --color=never "$mp"' \
+              ${healthPackage}/bin/nixshare-health >/dev/null; then
+              echo "rendered nixshare-health does not use the names-only directory probe" >&2
+              exit 1
+            fi
+            if ! grep -F 'setpriv --reuid "$probe_uid" --regid "$probe_gid" --init-groups' \
+              ${healthPackage}/bin/nixshare-health >/dev/null; then
+              echo "rendered nixshare-health cannot probe a root-squashed share as its intended user" >&2
+              exit 1
+            fi
+            if grep -F 'ls -la "$mp"' ${healthPackage}/bin/nixshare-health >/dev/null; then
+              echo "rendered nixshare-health still recursively stats the mountpoint listing" >&2
+              exit 1
+            fi
+            if grep -F 'systemctl restart "$(unit_for "$mp")"' \
+              ${healthPackage}/bin/nixshare-health >/dev/null; then
+              echo "rendered nixshare-health still directly restarts mount units" >&2
+              exit 1
+            fi
+            if ! grep -F "trap 'exit 143' TERM" \
+              ${healthPackage}/bin/nixshare-health >/dev/null; then
+              echo "rendered nixshare-health can continue teardown after TERM" >&2
+              exit 1
+            fi
+            touch "$out"
+          '';
 
-          nixshare-health-reset-behavior = pkgs.runCommand
-            "nixshare-health-reset-behavior"
-            { nativeBuildInputs = [ healthResetBehaviorFixture healthRestoreBehaviorFixture ]; }
-            ''
-              nixshare-health-reset-behavior-fixture
-              nixshare-health-restore-behavior-fixture
-              touch "$out"
-            '';
+          nixshare-health-reset-behavior =
+            pkgs.runCommand "nixshare-health-reset-behavior"
+              {
+                nativeBuildInputs = [
+                  healthResetBehaviorFixture
+                  healthRestoreBehaviorFixture
+                ];
+              }
+              ''
+                nixshare-health-reset-behavior-fixture
+                nixshare-health-restore-behavior-fixture
+                touch "$out"
+              '';
         }
         # ---------------------------------------------------------------
         # The cluster half, x86_64-linux only and narrow ON PURPOSE. Both
@@ -512,6 +564,7 @@
             clusterModule = self.nixidyModules.nixshare;
             values = ./examples/all/values.nix;
           };
-        });
+        }
+      );
     };
 }

@@ -51,7 +51,7 @@
 #                  everything" and not "it needs nothing", and renders no securityContext at all,
 #                  so an application whose live container carries none keeps carrying none.
 #                  Establishing it is a real change to a running pod, not a documentation edit.
-{}:
+{ }:
 {
   applications = {
     pingvin = {
@@ -59,7 +59,10 @@
 
       # The Next.js frontend. It proxies to a backend on another port INSIDE the container, which
       # is why nothing else is declared here and why the readiness path below matters.
-      ports.http = { number = 3000; protocol = "TCP"; };
+      ports.http = {
+        number = 3000;
+        protocol = "TCP";
+      };
       primaryPort = "http";
 
       # ONE DIRECTORY, holding an opaque SQLite database and the uploads tree beside it. That
@@ -92,7 +95,10 @@
       # WHAT IS DELIBERATELY NOT CLAIMED HERE is a read-only root filesystem. It very probably
       # holds, and "very probably" is the wrong standard for a field whose failure mode is a
       # process that starts and then cannot write.
-      privileges = { needsCapabilities = false; escalates = false; };
+      privileges = {
+        needsCapabilities = false;
+        escalates = false;
+      };
 
       env = { };
       args = [ ];
@@ -143,7 +149,10 @@
     versitygw = {
       image = "versity/versitygw";
 
-      ports.s3 = { number = 7070; protocol = "TCP"; };
+      ports.s3 = {
+        number = 7070;
+        protocol = "TCP";
+      };
       primaryPort = "s3";
 
       # TWO DIRECTORIES, and they are not the same kind of thing. `/data` is the POSIX tree that IS
@@ -162,7 +171,10 @@
       # THE ROOT S3 CREDENTIAL, named by the variables the process reads and never carried. These
       # two are the administrative keys for every bucket the gateway fronts; which Secret holds
       # them, and under which keys, is a deployment's business.
-      credentials.root = [ "ROOT_ACCESS_KEY" "ROOT_SECRET_KEY" ];
+      credentials.root = [
+        "ROOT_ACCESS_KEY"
+        "ROOT_SECRET_KEY"
+      ];
 
       # PROVE THE BACKEND IS WRITABLE BEFORE STARTING. The failure this catches is the silent one:
       # the mount is present but not writable -- a read-only dataset, a wrong owner -- and the
@@ -205,7 +217,10 @@
       # has to come before them. Keeping them in `args` would mean a declaration that adds one flag
       # gets a command line ending `posix /data --its-flag`, which is not the same command and is
       # not a command this gateway accepts. The order is the software's; this is where it is held.
-      trailingArgs = [ "posix" "/data" ];
+      trailingArgs = [
+        "posix"
+        "/data"
+      ];
 
       readiness = {
         path = "/health";
@@ -258,10 +273,22 @@
       # takes both TCP and UDP on the same number -- the UDP half is QUIC -- and discovery is UDP
       # on its own number. A catalogue that recorded only the web port would describe a workload
       # that cannot do the one thing it is for.
-      ports.webui = { number = 8384; protocol = "TCP"; };
-      ports.sync-tcp = { number = 22000; protocol = "TCP"; };
-      ports.sync-udp = { number = 22000; protocol = "UDP"; };
-      ports.discovery = { number = 21027; protocol = "UDP"; };
+      ports.webui = {
+        number = 8384;
+        protocol = "TCP";
+      };
+      ports.sync-tcp = {
+        number = 22000;
+        protocol = "TCP";
+      };
+      ports.sync-udp = {
+        number = 22000;
+        protocol = "UDP";
+      };
+      ports.discovery = {
+        number = 21027;
+        protocol = "UDP";
+      };
       primaryPort = "webui";
 
       # TWO DIRECTORIES, and the first one is an IDENTITY rather than data. `/config` holds the

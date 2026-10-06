@@ -3,7 +3,9 @@
 # during scaffolding to confirm modules/*.nix evaluates cleanly end to end
 # (schema, both providers, watchdog render, assertions) before publishing.
 # Safe to delete; nothing imports this file.
-{ nixpkgs ? <nixpkgs> }:
+{
+  nixpkgs ? <nixpkgs>,
+}:
 let
   system = "x86_64-linux";
   eval = nixpkgs.lib.nixosSystem {
@@ -21,7 +23,10 @@ let
             peer = "storage-host";
             remotePath = "/export/example";
             mountpoint = "/mnt/example";
-            cacheSettings = { actimeo = "60"; fsc = "true"; };
+            cacheSettings = {
+              actimeo = "60";
+              fsc = "true";
+            };
           };
           shares.backups = {
             protocol = "cifs";
