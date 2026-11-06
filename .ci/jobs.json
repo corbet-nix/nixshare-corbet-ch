@@ -1,9 +1,31 @@
 {
   "schema": 1,
   "generator": "ccid render v1",
-  "tool_revision": "bd9aff07073185fb0a3503bab331aedefb6d8fd2",
-  "manifest_sha256": "b2b6e39bff09d461e5576100e472f4cd598b7a922882dafaf65bf468bb822994",
+  "tool_revision": "10a28f64c3bb63dfade833dd219cba0f504c9345",
+  "manifest_sha256": "886f42c118f78e00c7ec8e57d149024b4ada1d28c71f21a81e74b2e3680db929",
   "jobs": {
+    "linux-arm64": {
+      "job": "linux-arm64",
+      "scheduler": "remote",
+      "checks": [
+        "native"
+      ],
+      "workflow": "ccid-remote",
+      "command": [],
+      "push_branches": [
+        "main"
+      ],
+      "paths": [
+        "**.nix",
+        "flake.lock",
+        "checks/**",
+        "modules/**",
+        ".gitlab-ci.yml"
+      ],
+      "provider": "gitlab",
+      "platform": "linux-arm64",
+      "timeout_minutes": 45
+    },
     "verify": {
       "job": "verify",
       "scheduler": "forgejo",
@@ -21,7 +43,8 @@
       "runs_on": "heavy",
       "events": [
         "manual"
-      ]
+      ],
+      "archive_inputs": true
     }
   }
 }
