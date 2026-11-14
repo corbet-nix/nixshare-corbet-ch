@@ -15,10 +15,6 @@ mode = "eval"
 kind = "nix"
 mode = "list"
 
-[checks.all-systems]
-kind = "nix"
-mode = "all-systems"
-
 # Pre-existing nix checks above preserved verbatim; Crow job wiring appended below.
 
 [render]
@@ -26,21 +22,6 @@ render_schema = 2
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["native", "eval", "list", "all-systems"]
+checks = ["native", "eval", "list"]
 workflow = "ci"
 command = ["bash", ".ci/run-cached.sh"]
-events = ["manual"]
-
-# Native linux-arm64 evidence that no owned worker can produce: the GitLab mirror's own pipeline
-# (.gitlab-ci.yml, `nix flake check` on a hosted Arm64 runner), dispatched by the remote CI broker
-# and reported back as the commit status "remote / linux-arm64". At most one branch run per 72 h
-# when one of the paths changed, plus every release tag.
-[jobs.linux-arm64]
-scheduler = "remote"
-provider = "gitlab"
-platform = "linux-arm64"
-workflow = "ccid-remote"
-checks = ["native"]
-push_branches = ["main"]
-paths = ["**.nix", "flake.lock", "checks/**", "modules/**", ".gitlab-ci.yml"]
-timeout_minutes = 45

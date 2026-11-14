@@ -4,6 +4,6 @@ The default selection is `eval,native`. Native Linux success does not certify a 
 
 Additional coverage limits:
 
-- Native ARM Linux execution exists in Actions; x86 Crow cannot replace that evidence. Keep native gate explicit.
+- ARM is never emulated: `eval` evaluates every declared system, including `aarch64-linux`, without building it. No ARM derivation is built or run in CI.
 
-Hosted Actions keeps native ARM automatic and preserves the full manual matrix; Crow runs the portable x86 checks.
+The `verify` job runs on Forgejo own compute (label `linux`) by manual dispatch. `native` builds the x86_64 checks, `eval` evaluates all declared systems without building, and `list` shows the inventory. Nothing runs on the GitHub or GitLab copies.
