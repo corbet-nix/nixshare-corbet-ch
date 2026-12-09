@@ -1,49 +1,76 @@
 # nixshare
 
-Declarative NFS/CIFS shares. The client side names its server as a
-[nixnet](https://github.com/corbet-nix/nixnet-corbet-ch) peer instead
-of a hardcoded address, plus a watchdog that detects a stuck automount
-attempt and force-unmounts it **before** it hangs the session, instead of
-after. The server side exports a ZFS `sharenfs`/`sharesmb`-carried tree
-matrix — kernel NFSv4 + Samba, both fully declarative.
+nixshare declares NFS and CIFS filesystems on Linux hosts, exports ZFS-backed
+trees to NFS and SMB clients, and declares byte-moving applications to a
+Kubernetes app grammar. A share names its server as an NSS-resolvable `peer`
+rather than a literal address, so address failover can be supplied by
+something else (such as a `nixnet` peer entry, which nixshare neither imports
+nor depends on). Two systemd timers watch the client side: a watchdog that
+force-unmounts an automount attempt that never establishes, and a health
+monitor that reports and optionally resets a mount that established but has
+degraded to seconds per RPC.
 
-**The problem this solves:** a laptop with several NFS automounts, every
-one hardcoded to a single VPN-overlay address for its server. The overlay
-dies (VPN daemon crash, management server hiccup, whatever) — every
-automount attempt now blocks against a dead address. The first program
-that happens to `stat()` one of those mountpoints (a shell's prompt doing
-tab-completion, a file manager populating its sidebar, anything) hangs
-with it, and because the hang is inside an uninterruptible kernel wait,
-not even `kill -9` frees it. The only way out used to be a manual
-`sudo umount -f -l` per stuck mount, entered by hand, after the session was
-already wedged.
+## What it covers
 
-[nixnet](https://github.com/corbet-nix/nixnet-corbet-ch) already solves
-the *address* half of this generically — a peer is reachable over several
-transports (LAN, overlay, …), nixnet health-checks them and keeps
-`/etc/hosts` pointed at whichever one currently works. nixshare is the
-NFS/CIFS-specific layer on top of that: share definitions that name their
-server as a nixnet peer instead of a literal address (so a share
-automatically gets nixnet's LAN/overlay failover, with zero address logic
-of nixshare's own), plus the piece nixnet alone doesn't cover — a watchdog
-that catches an in-flight mount attempt that's taking too long and
-proactively unsticks it, rather than leaving a human to notice the session
-is wedged and reach for `sudo umount -f -l` themselves.
+- **Client mounts** — `nixshare.shares.<name>` generates a systemd mount and
+  automount pair per share, with NFS- and CIFS-specific option builders in
+  separate provider modules.
+- **Client monitoring** — `nixshare.watchdog` handles a mount attempt stuck in
+  `activating`; `nixshare.health` handles an `active` mount whose RPCs have
+  become slow.
+- **Server exports** — `nixshare.server.nfs` and `nixshare.server.cifs` apply a
+  caller-supplied ZFS `sharenfs` / `sharesmb` matrix through reconcile oneshots.
+- **Cluster applications** — `nixidyModules.nixshare` defines three catalogued
+  workloads (a file-sharing service, an S3 gateway, and a Syncthing peer) into
+  the `nixk3s` app grammar.
 
-## Quickstart
+## Family context
+
+This repository is one of the `nix*` repositories that each own one concern of
+a NixOS fleet. Its concern is making a filesystem reachable from somewhere
+else, in either direction, plus the recovery paths for a mount that stops
+working.
+
+Flake inputs that are family repositories or other non-nixpkgs inputs:
+
+| Input | Role |
+|---|---|
+| `nixidy` | The renderer used only by the cluster checks; the host-side modules do not use it. |
+| `nixk3s` | Supplies the `nixk3s.apps` grammar and the `mkConsumerModule` factory used by `nixidyModules.nixshare`, and the apps module used by the checks. |
+
+No sibling `nix*` repository lists nixshare as a flake input. `nixnet` and
+`nixpush` appear in documentation as optional consumer-side pairings only;
+neither is a flake input of this repository.
+
+## Flake outputs
+
+| Output | Names |
+|---|---|
+| `nixosModules` | `core` (= `default`), `nfs-provider`, `cifs-provider`, `fscache-provider`, `nfs-server-provider`, `cifs-server-provider` |
+| `systemManagerModules` | `core` (= `default`), `nfs-provider`, `cifs-provider`, `fscache-provider` |
+| `nixidyModules` | `nixshare` (= `default`) |
+| `packages.<system>` | `nixshare-watchdog`, `nixshare-health`, `default` (= `nixshare-watchdog`) |
+| `lib` | `applications` — the cluster catalogue |
+| `checks.<system>` | `nixshare-sharenfs-injection-guard`, `nixshare-client-provider-contract`, `nixshare-system-manager-provider-contract`, `nixshare-syncthing-contract`, `nixshare-health-clean-path-contract`, `nixshare-health-reset-behavior`, and on `x86_64-linux` only `cluster-eval` and `cluster-render` |
+| `formatter` | `nixfmt-rfc-style` |
+
+Supported systems are `x86_64-linux` and `aarch64-linux`. The two cluster
+checks are built on `x86_64-linux` only.
+
+## Quickstart (NixOS)
 
 ```nix
-# flake.nix (consumer side)
+# flake.nix
 {
-  inputs.nixshare.url = "github:corbet-nix/nixshare-corbet-ch";
+  inputs.nixshare.url = "git+https://git.corbet.ch/corbet-nix/nixshare-corbet-ch.git?allRefs=1";
 
   outputs = { self, nixpkgs, nixshare, ... }: {
-    nixosConfigurations.example-host = nixpkgs.lib.nixosSystem {
+    nixosConfigurations.host-a = nixpkgs.lib.nixosSystem {
       modules = [
-        nixshare.nixosModules.default # core: schema + watchdog, zero providers
+        nixshare.nixosModules.default        # schema, watchdog, health monitor
         nixshare.nixosModules.nfs-provider
         nixshare.nixosModules.cifs-provider
-        nixshare.nixosModules.fscache-provider # only when any NFS share uses fsc
+        nixshare.nixosModules.fscache-provider  # only if an NFS share sets fsc
         ./configuration.nix
       ];
     };
@@ -53,620 +80,523 @@ is wedged and reach for `sudo umount -f -l` themselves.
 
 ```nix
 # configuration.nix
-nixshare = {
-  enable = true;
+{
+  nixshare = {
+    enable = true;
 
-  # Optional: wire force-unmount alerts through nixpush. Requires
-  # github:corbet-nix/nixpush-corbet-ch's own module to be imported
-  # too -- nixshare has no hard dependency on it (see
-  # `watchdog.alertCommand`'s own option doc), this is just the intended
-  # pairing.
-  watchdog.alertCommand =
-    config.nixpush.lib.mkSendCommand { channel = "alerts"; priority = "urgent"; };
+    shares.example = {
+      protocol = "nfs";
+      peer = "storage-host";            # any NSS-resolvable name
+      remotePath = "/export/example";
+      mountpoint = "/mnt/example";
+      cacheSettings = {
+        actimeo = "60";
+        fsc = "true";
+      };
+    };
 
-  shares.example = {
-    protocol = "nfs";
-    peer = "storage-host"; # a nixnet.peers."storage-host" entry -- see below
-    remotePath = "/export/example";
-    mountpoint = "/mnt/example";
-    cacheSettings = {
-      actimeo = "60";
-      fsc = "true"; # persistent local cachefilesd cache -- per share, see below
+    shares.backups = {
+      protocol = "cifs";
+      peer = "storage-host";
+      remotePath = "backups";          # SMB share name, no leading slash
+      mountpoint = "/mnt/backups";
+      credentialsFile = "/run/secrets/nixshare-backups.cred";
+    };
+
+    # Required only when a share sets cacheSettings.fsc = "true".
+    fscache = {
+      enable = true;
+      cacheDir = "/var/cache/fscache";
     };
   };
-
-  shares.backups = {
-    protocol = "cifs";
-    peer = "storage-host";
-    remotePath = "backups"; # SMB share name, no leading slash
-    mountpoint = "/mnt/backups";
-    credentialsFile = "/run/secrets/nixshare-backups.cred"; # username=/password=, sops/agenix-rendered
-  };
-};
-
-# `fsc` needs a local cache daemon. The NixOS provider uses NixOS's native
-# cachefilesd service; a system-manager host uses the matching adapter below.
-nixshare.fscache = {
-  enable = true;
-  cacheDir = "/var/cache/fscache";
-};
-
-# The peer named above, so "storage-host" inherits LAN/overlay failover --
-# see github:corbet-nix/nixnet-corbet-ch's own README for the full
-# option surface. nixshare only needs the name to already be
-# NSS-resolvable; it neither requires nor knows about nixnet directly.
-nixnet.enable = true;
-nixnet.peers."storage-host" = {
-  hostnames = [ "storage-host" ];
-  transports = [
-    { address = "192.0.2.10"; priority = 10;
-      probe = { method = "tcp"; port = 2049; }; } # LAN, preferred
-    { address = "198.51.100.10"; priority = 50;
-      probe = { method = "tcp"; port = 2049; }; } # overlay, fallback
-  ];
-  onAllDown = "lastKnownGood"; # right call for a soft-mounted, retry-tolerant share
-};
+}
 ```
 
-```console
-$ systemctl status nixshare-watchdog.timer
-● nixshare-watchdog.timer - Poll nixshare automounts for stuck establish attempts
-     Loaded: loaded
-     Active: active (waiting)
-    Trigger: n/s left
+`nixshare.watchdog.enable` and `nixshare.health.enable` both default to `true`
+once `nixshare.enable` is set. `peer` is resolved by ordinary NSS; if a
+[`nixnet`](https://git.corbet.ch/corbet-nix/nixnet-corbet-ch) peer publishes the
+name, the share inherits whatever address failover that peer provides. nixnet
+is not an input of this flake.
 
-$ ls /mnt/example        # first access triggers the automount, transparently
-...
+`watchdog.alertCommand` and `health.alertCommand` accept any shell command
+prefix that takes one trailing message argument. nixpush's
+`config.nixpush.lib.mkSendCommand` is a convenient way to build one if a
+consumer already imports nixpush; nixpush is not an input of this flake.
 
-# Simulate the failure this project exists for: the peer goes dark mid-mount.
-# Within automountTimeoutSec of the attempt starting, the watchdog notices,
-# force-lazy-unmounts it, and (if alertCommand is set) sends an alert --
-# nobody has to notice the session is stuck and reach for sudo by hand.
-$ journalctl -u nixshare-watchdog.service -n5
-nixshare-watchdog: share 'example' (/mnt/example, unit mnt-example.mount) has been activating for 31s (>= 30s) -- force-lazy-unmounting
-nixshare-watchdog: umount -f -l /mnt/example succeeded
-nixshare-watchdog: ALERT: nixshare: force-unmounted stuck share 'example' at /mnt/example on example-host after 31s (threshold 30s)
-```
-
-## How the watchdog works
-
-`nixshare-watchdog` ([pkgs/nixshare-watchdog.nix](pkgs/nixshare-watchdog.nix))
-is a real, working shell tool run by `nixshare-watchdog.service`
-(`Type = "oneshot"`, root, no sandboxing — see [Security](#security) for
-why), fired every `watchdog.pollIntervalSec` (default `10`) by
-`nixshare-watchdog.timer`. Every tick, for every configured share:
-
-1. **Resolve the mountpoint to its systemd unit.** `systemd-escape --path
-   --suffix=mount "$mountpoint"` — the real command, not a hand-rolled
-   reimplementation of systemd's path-escaping (deliberately runtime, not
-   Nix-eval-time, so it needs nothing from `system-manager`'s smaller
-   module-argument surface — see `experiments/README.md` #003).
-2. **Check if an attempt is even in flight.** `systemctl show -p
-   ActiveState --value "$unit"` — if it isn't `activating`, there's
-   nothing to do; move on to the next share. This is a fresh query every
-   tick, not a cache — the watchdog carries no state of its own between
-   invocations at all.
-3. **Measure how long it's been in flight.** `systemctl show -p
-   InactiveExitTimestamp --value "$unit"` (the moment it left `inactive`,
-   i.e. began trying to establish) against the current time.
-4. **If that duration has crossed the share's own
-   `automountTimeoutSec`:** force-lazy-unmount it — `umount -f -l
-   "$mountpoint"` — **directly**, at the VFS level. This is the crucial
-   design point: it does *not* go through `systemctl stop` or try to kill
-   the blocked `mount(8)` helper process first. A mount attempt stuck
-   against a dead peer is typically blocked in an *uninterruptible* kernel
-   wait — not even `SIGKILL` frees it, which is exactly why systemd's own
-   `TimeoutSec=` (`establishTimeoutSec`, applied by every provider) isn't
-   sufficient by itself: it can send a kill signal, but it can't make a
-   D-state process die. `umount -f -l` sidesteps that entirely by
-   detaching the mountpoint from the namespace immediately, independent of
-   whatever the stuck helper process is still doing kernel-side — the
-   exact effect of the manual `sudo umount -f -l` recovery this replaces,
-   just automatic and proactive instead of manual and reactive.
-5. **Clean up and alert.** `systemctl reset-failed` on the unit (courtesy;
-   harmless if it never actually reached `failed`), then — if
-   `watchdog.alertCommand` is configured — fire it with a message
-   describing what happened. A failed alert never blocks or reverts the
-   recovery: the `umount` already happened by the time alerting is even
-   attempted.
-
-The watchdog is completely protocol-blind: it never knows or cares whether
-a share is NFS or CIFS (see `CONTRIBUTING.md`'s ground rules) — it only
-ever operates on `(name, mountpoint, automountTimeoutSec)` triples read
-from `/etc/nixshare/watchdog.json`, the one JSON file `modules/core.nix`
-renders. That file is the entire interface between Nix and the watchdog
-script, the same shape as nixnet's own `/etc/nixnet/config.json` contract.
-
-## How the health monitor works
-
-The watchdog above catches a mount that never **establishes**. There is a
-second failure mode it structurally cannot see: a mount that established
-perfectly, is `active`, whose files read back correctly — and where every
-RPC takes seconds. systemd sees nothing wrong, so no unit ever leaves
-`active` and no watchdog fires. The session is unusable anyway.
-
-Measured on a real client during the incident this was written for:
-
-| operation | on the client | same op server-side |
-|---|---|---|
-| one `stat()` | **3263 ms** | 0.075 ms |
-| one `touch()` | **1947 ms** | — |
-| 200 small creates | **382 s** | 15 ms |
-
-…while `ping` to the server was 3.4 ms, and `nfsstat -rc` showed
-**retrans=1 out of 5,075,060 calls**. Nothing was retrying or failing; every
-RPC simply stalled before it went out. The kernel's only complaint was
-`SUNRPC: reached max allowed number (1) did not add transport to server`.
-The trigger was a metadata storm against the mount (a recursive `chown` over
-a git object store — ~10⁵ failing per-file operations). It never recovered
-on its own.
-
-`nixshare.health` probes each **already-established** mount on a
-timer, and escalates only on a sustained stall:
-
-1. **Probe** — two independent checks per mounted share, each hard-bounded by
-   `probeTimeoutSec`; slower than `degradedLatencyMs` on *either* counts as
-   degraded. The first is a `stat()` of a name guaranteed not to exist, so it
-   can never be served from the attribute cache (`lookupcache=positive`
-   caches only successful lookups) — without this, a mountpoint something
-   else keeps touching can stay cache-warm for an entire incident and the
-   probe never forces a live RPC at all. The second reads a names-only,
-   unsorted directory listing from the mountpoint (`ls -U1 --color=never`), because
-   a wedge confined to READDIRPLUS has been observed leaving plain
-   `stat()`/read/write on the same mount working normally for hours — a probe
-   built from `stat()` alone cannot see that class regardless of tuning. It
-   deliberately does not use a full `ls -la`: that stats every child and, on
-   a ZFS `crossmnt` tree, can cross many filesystems and manufacture seconds
-   of cold export-cache work. The second check is a narrower guarantee than
-   the first: it targets the mountpoint itself rather than a target
-   constructed to defeat caching, so on a share something else scans within
-   `actimeo`, it can still read from a warm directory-page cache — a known,
-   stated gap, not a silent one (see `pkgs/nixshare-health.nix`'s header).
-   Both checks assume this provider's
-   `lookupcache=positive`/`actimeo` defaults; CIFS shares run the same
-   probe without an equivalent documented guarantee. If the server uses
-   `root_squash` and the share root is not world-readable, set
-   `health.probeUser`: only these two read-only operations drop to that local
-   identity, while all recovery actions remain root.
-2. **Hysteresis** — `consecutiveFailures` bad ticks in a row before acting.
-   A big copy, a cold cache or a scrub on the server produces one slow tick,
-   never a sustained one; the client wedge never clears on its own, so
-   waiting costs nothing.
-3. **The gate** — is the server actually reachable on its own port (2049 /
-   445)? A dead server and a wedged client look identical from the
-   mountpoint. If the server is down this **alerts and stops**: tearing down
-   mounts would achieve nothing except fighting the automount that is trying
-   to re-establish them.
-4. **Respond**, bounded by `recovery`:
-   `alert` (the default) reports only. `reset-client` is an explicit NFS-only
-   opt-in which rebuilds the shared NFS client. There is no direct mount-unit
-   restart stage: restarting one share cannot replace the peer-wide client,
-   and a failed restart can remove the mount without first restoring its
-   automount trigger.
-
-### Why recovery is grouped by peer, not by share
-
-This is the part that is worth knowing, because the obvious fix does not
-work. NFS keeps **one `nfs_client` per server**, shared by every mount of
-that server (`/proc/fs/nfsfs/servers`, `USE` column). Unmounting a single
-mountpoint leaves that refcount non-zero, so the remount reattaches to the
-*same wedged client* and nothing changes — confirmed by hand during the
-incident, twice.
-
-The client is destroyed only when **every** mount of that server is gone
-**and** the fscache cookies pinning it are released. So `reset-client` stops
-all of the peer's mounts and automounts, stops `cachefilesd`, unloads the
-`cachefiles` module, and then waits for the captured client and volume rows
-and all of its live TCP/2049 sockets to disappear before bringing anything
-back. A successful `umount -f -l` only proves namespace detachment: an open
-reference can keep the old client alive. If that kernel state remains after
-`health.resetTeardownTimeoutSec`, the monitor restores the mounts but reports
-`RESET INCOMPLETE` with separate client, volume, and socket counts. It never
-calls that path a complete client reset. That is why the config is rendered
-as peer groups rather than a flat share list: a per-share view makes the only
-effective cure unexpressible.
-
-`reset-client` only ever runs for `protocol = "nfs"`, only when explicitly
-configured, and never when the server is unreachable. Restoration starts
-every automount before attempting any mount, and an on-disk teardown marker
-is retained until every requested unit has started successfully. The same
-routine handles normal completion, signals, `ExecStopPost`, and orphaned
-markers from a killed process. `cooldownSec` bounds how often a reset may run,
-so a cure that does not help degrades into an alert rather than a teardown
-loop.
-
-**This has a hard prerequisite, and the monitor checks it for you.** Because
-the client is shared per server, `reset-client` can only destroy it if
-*every* live mount of that server goes down together. Any mount nixshare
-does not know about — a different export of the same server, a hand-rolled
-`systemd.mount`, an `/etc/fstab` line — holds the refcount above zero, and
-the reset becomes a silent no-op that reports success and changes nothing.
-Before tearing anything down the monitor lists the mounts of that server it
-is *not* covering and says so, and if the cure then fails it names them as
-the likely cause. Declare them as shares of the same `peer` (they need no
-other change) and recovery works.
-
-On one real box, seven mounts of the same server — including a completely
-different export — all shared a single `nfs_client`; declaring only one of
-them would have made recovery impossible while looking like it ran.
-
-## Options
-
-`nixshare.*` (core — [modules/core.nix](modules/core.nix)):
-
-- `enable` — turn nixshare on: renders `/etc/nixshare/watchdog.json` and
-  starts the watchdog timer.
-- `archPackages` — read-only official-Arch package intent for a
-  system-manager host's Pacman reconciler. It is empty unless an active client
-  provider needs packages; do not hand-maintain `nfs-utils` or `cifs-utils`
-  alongside it.
-- `aurPackages` — read-only AUR package intent for the AUR half of that
-  reconciler. `cachefilesd` belongs here, not in an official-repository list.
-- `establishTimeoutSec` (default `15`) — every provider's `.mount` unit
-  `TimeoutSec=`. Bounds a normal failure fast; does not by itself free a
-  genuinely stuck attempt (see [How the watchdog works](#how-the-watchdog-works)).
-- `shares.<name>.protocol` — `"nfs"` or `"cifs"`. Requires the matching
-  `nfs-provider`/`cifs-provider` module imported (asserted).
-- `shares.<name>.peer` — a name, not a raw address; conventionally a
-  [nixnet](https://github.com/corbet-nix/nixnet-corbet-ch)
-  `nixnet.peers.<name>` entry, but any NSS-resolvable name works.
-- `shares.<name>.remotePath` — NFS export path, or CIFS share name (no
-  leading slash).
-- `shares.<name>.mountpoint` — local mount point.
-- `shares.<name>.automountTimeoutSec` (default `30`) — the watchdog's
-  per-share threshold; must exceed `establishTimeoutSec` (asserted). See
-  `experiments/README.md` #001.
-- `shares.<name>.automountIdleTimeoutSec` (default `600`) — idle-teardown
-  bound (`automountConfig.TimeoutIdleSec`).
-- `shares.<name>.credentialsFile` — cifs only; runtime path to a
-  `username=`/`password=` file, never copied into the store.
-- `shares.<name>.cacheSettings` — freeform, protocol-specific tuning
-  (shape opaque to core, same pattern as nixpush's `channels.<name>.settings`);
-  see each provider module for its recognized keys.
-- `shares.<name>.extraOptions` — extra raw `mount(8)` options appended
-  verbatim.
-- `watchdog.enable` (default `true`), `.pollIntervalSec` (default `10`,
-  see `experiments/README.md` #002), `.package` (override to pin/patch).
-- `watchdog.alertCommand` — a shell command prefix the watchdog appends a
-  message to and runs on every force-unmount; intended to be filled from
-  nixpush's `mkSendCommand` (see Quickstart), not a hard dependency.
-- `health.probeUser` — optional local identity for read-only health probes;
-  needed for non-world-readable NFS roots behind `root_squash`. Recovery
-  remains root.
-- `health.recovery` (default `"alert"`) — alert without mutation, or explicitly
-  opt into the NFS-only `"reset-client"` teardown. There is deliberately no
-  per-mount restart mode: it cannot replace the peer-wide NFS client.
-- `health.resetTeardownTimeoutSec` (default `30`) — bounded wait between
-  force-lazy-unmount and remount during `reset-client`. Completion requires
-  the target NFS client, its volumes, and live TCP/2049 transports to vanish;
-  retained state produces a typed incomplete-reset alert instead.
-
-`nixshare.providers.*` — internal registry, set by provider
-modules, not meant to be set directly.
-
-`modules/providers/nfs.nix` — recognized `cacheSettings` keys: `nfsvers`
-(default `4.2`), `timeo` (default `50`), `retrans` (default `3`),
-`actimeo` (default `60`), `lookupcache` (default `positive`), `nconnect`
-(default `8`), `fsc` (`"true"`/`"false"`, default `"false"`), `softreval`
-(`"true"`/`"false"`, default `"false"`). Always mounts `soft` (never `hard`
-— see the design note below) with `nofail`.
-
-`softreval` is not a throughput knob. While the server is reachable it changes
-nothing, because revalidation simply succeeds. It matters only once
-revalidation has timed out: the client keeps serving paths and attributes it
-already holds instead of failing. On a plain `soft` mount an outage makes even
-a `stat()` on an already-cached path fail after the retrans budget — which is
-how a desktop session, which stats every mountpoint at login, stalls on data
-the client is already holding. Operations that genuinely need the server still
-time out and error after `retrans`, so the bounded-failure property `soft`
-exists to provide is preserved rather than traded away. `nfs(5)` also names
-unmounting a tree from a permanently-dead server as a motivating case — the
-same stuck-teardown class the watchdog above exists to survive.
-
-**`fsc` is genuinely per-share — but concurrent establishment can leak it.**
-Verified by remounting shares one at a time and reading the live flag from
-`/proc/mounts`: each share honours its own declaration in both directions.
-What does *not* survive is parallel setup. On a nine-share host, the four
-shares still mounted from boot carried `fsc` despite their units never
-asking for it — exactly the set that established simultaneously when the
-desktop session stat'd every mountpoint at login. A mount with no `fsc` in
-its own options can come up cloned from a superblock belonging to one that
-has it, and the result is invisible in the unit file; only `/proc/mounts`
-and `/proc/fs/nfsfs/volumes` show it. Remounting that share alone fixes it
-until the next boot.
-
-That is a runtime race, not a declaration error, so there is no eval-time
-guard for it. The reliable mitigation is placement: keep `fsc = "true"` off
-any share that participates in the login-time mount storm, and put it on
-the big, cold, deliberately-accessed trees instead.
-
-Worth knowing before turning it on: FS-Cache accelerates **data** reads
-only. It does nothing for `OPEN`/`GETATTR`/`LOOKUP`/`READDIR`, and on a
-metadata-bound workload it is not neutral — it turns every file the client
-touches into a cookie lifecycle on the unbound `fscache` workqueue. On a
-tree-walk-heavy host that measured 163k `OPEN` against 18 `READ` RPCs, that
-came to 579k cookie acquisitions in 26 minutes for 447 cache writes, and
-three concurrent recursive greps put >1000 `kworker/uNN:M-fscache` threads
-into D-state at load average 341. Cache large files you re-read; do not
-cache a source tree you mostly walk.
-
-`fscache-provider` adds `nixshare.fscache`: `enable`, `cacheDir`, `tag`,
-and the `watermarks.{brun,bcull,bstop,frun,fcull,fstop}` percentages. It
-asserts that the run/cull/stop bands are ordered correctly, loads the
-`cachefiles` kernel module, and makes a share that asks for `fsc` fail
-evaluation unless this daemon is enabled. NixOS uses its native
-`services.cachefilesd` module; system-manager declares `/etc/cachefilesd.conf`
-and reconciles Arch's cachefilesd unit after the host package reconciler has
-installed it.
-
-`modules/providers/cifs.nix` — recognized `cacheSettings` keys: `vers`
-(default `3.1.1`), `cache` (default `strict`). Falls back to the `guest`
-mount option when `credentialsFile` is unset.
-
-**Design note — why two providers, one schema:** NFS and CIFS mount option
-shapes genuinely differ (`actimeo`/`fsc`/`nconnect` have no CIFS
-equivalent; `credentials=`/`cache=` have no NFS equivalent), so a single
-`types.enum`-dispatched mount-string builder inside core would just be an
-`if protocol == "nfs"` branch wearing a trenchcoat. Splitting it into two
-provider modules under one shared schema (`peer`/`remotePath`/`mountpoint`/
-timeouts/watchdog coverage) keeps core protocol-blind and mirrors the
-"core + pluggable provider" shape nixnet and nixpush both already use —
-see `CONTRIBUTING.md` for the exact three-step contract a provider module
-follows.
-
-## Non-NixOS hosts (via `system-manager`)
-
-`nixosModules.*` providers use NixOS-native filesystem and cache service
-options. For a non-NixOS Linux box applying config with
-[numtide/system-manager](https://github.com/numtide/system-manager)
-instead, import `systemManagerModules.*` instead — the same schema with
-matching platform adapters:
+## Quickstart (system-manager)
 
 ```nix
 {
-  inputs.nixshare.url = "github:corbet-nix/nixshare-corbet-ch";
-}
-imports = [
-  inputs.nixshare.systemManagerModules.core
-  inputs.nixshare.systemManagerModules.nfs-provider
-  inputs.nixshare.systemManagerModules.cifs-provider
-  inputs.nixshare.systemManagerModules.fscache-provider
-];
-nixshare.enable = true;
-nixshare.fscache.enable = true;
+  imports = [
+    inputs.nixshare.systemManagerModules.default
+    inputs.nixshare.systemManagerModules.nfs-provider
+    inputs.nixshare.systemManagerModules.cifs-provider
+    inputs.nixshare.systemManagerModules.fscache-provider
+  ];
 
-# The host reconciler installs packages; Nixshare then marks its selected
-# packages explicit so unrelated dependency changes cannot remove them.
-nixarch.packages.pacman = config.nixshare.archPackages;
-nixarch.packages.aur = config.nixshare.aurPackages;
-nixshare.systemManager.packageReconcilerUnit = "nixarch-packages-reconcile.service";
-# ... same options as above
+  nixshare = {
+    enable = true;
+    fscache.enable = true;
+    systemManager.packageReconcilerUnit = "example-packages.service";
+    shares.example = {
+      protocol = "nfs";
+      peer = "storage-host";
+      remotePath = "/export/example";
+      mountpoint = "/mnt/example";
+    };
+  };
+}
 ```
 
-The system-manager backend writes only declarative `/etc` state and systemd
-units. The host owns the official-repository and AUR package transactions,
-while Nixshare's idempotent ownership unit records its selected packages as
-explicit after that transaction.
-Its FS-Cache bridge then enables and restarts the distribution-owned cachefilesd
-unit, so package installation, ownership, configuration, kernel-module loading,
-and daemon lifecycle all converge from Git on every activation.
+The host owns package installation. nixshare publishes intent in
+`nixshare.archPackages` and `nixshare.aurPackages`; map them to the host's own
+package reconciler. The optional `systemManager.packageReconcilerUnit` makes
+nixshare's ownership unit run after that reconciler and mark the selected
+packages explicit with `pacman -D --asexplicit`.
+
+## Quickstart (nixidy cluster)
+
+The cluster module defines into `nixk3s.apps`, so the grammar module must be
+imported alongside it.
+
+```nix
+nixidy.lib.mkEnv {
+  inherit pkgs;
+  modules = [
+    inputs.nixk3s.nixidyModules.apps
+    inputs.nixshare.nixidyModules.nixshare
+    {
+      nixidy.target.repository = "https://example.org/example-org/example-gitops.git";
+      nixidy.target.branch = "main";
+
+      nixshare.applications.files = {
+        app = "pingvin";
+        version = "0.0.0";
+        state.data.hostPath = "/srv/example";
+      };
+    }
+  ];
+}
+```
+
+The checks evaluate the module the same way: `nixidy.lib.mkEnv` with the
+`nixk3s` apps module, `nixidyModules.nixshare`, and a values module.
+
+## Options
+
+Option names, types and defaults below are read from the module sources.
+
+### `nixshare.*` — core schema
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixshare.enable` | bool | `false` | Turns on the schema, the two timers, and `/etc/nixshare/*.json` rendering. |
+| `nixshare.archPackages` | list of string | read-only, computed | Official Arch package names contributed by enabled providers, plus `syncthing` when enabled. |
+| `nixshare.aurPackages` | list of string | read-only, computed | AUR package names contributed by enabled providers. |
+| `nixshare.syncthing.enable` | bool | `false` | Adds `syncthing` to `archPackages`; configures and starts nothing. |
+| `nixshare.establishTimeoutSec` | positive integer | `15` | `TimeoutSec` applied to every generated `.mount` unit. |
+| `nixshare.providers.<name>.enable` | bool (internal) | `false` | Set by provider modules to register their protocol. |
+| `nixshare.providers.<name>.archPackages` | list of string (internal) | `[ ]` | Official-package intent contributed by that provider. |
+| `nixshare.providers.<name>.aurPackages` | list of string (internal) | `[ ]` | AUR intent contributed by that provider. |
+
+The `nixshare.providers` registry is internal and is not meant to be set
+directly.
+
+### `nixshare.shares.<name>.*`
+
+`nixshare.shares` is an attribute set of submodules and defaults to `{ }`.
+A share's `protocol` must have its matching provider module imported; this is
+asserted at evaluation time.
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `protocol` | enum: `nfs`, `cifs` | required | Selects the provider that builds the mount unit. |
+| `peer` | string | required | Server name; concatenated into `what =` and resolved by NSS. |
+| `remotePath` | string | required | NFS export path, or CIFS share name without a leading slash. |
+| `mountpoint` | path | required | Local mount point. |
+| `automountTimeoutSec` | positive integer | `30` | Watchdog threshold for this share; must exceed `nixshare.establishTimeoutSec` (asserted). |
+| `automountIdleTimeoutSec` | positive integer | `600` | Idle teardown bound (`automountConfig.TimeoutIdleSec`). |
+| `credentialsFile` | null or path | `null` | CIFS only: absolute runtime path to a `username=` / `password=` / `domain=` credentials file. When unset, the CIFS provider mounts with `guest`. |
+| `cacheSettings` | attribute set of string | `{ }` | Protocol-specific mount options; recognized keys are listed below. |
+| `extraOptions` | list of string | `[ ]` | Raw `mount(8)` options appended after everything `cacheSettings` produces. |
+
+### `nixshare.watchdog.*`
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `watchdog.enable` | bool | `true` | Runs `nixshare-watchdog.timer` / `.service`. |
+| `watchdog.pollIntervalSec` | positive integer | `10` | Timer interval; also the initial `OnBootSec`. |
+| `watchdog.alertCommand` | null or string | `null` | Shell command prefix that receives one trailing quoted alert message; `null` logs to the journal only. |
+| `watchdog.package` | package | `nixshare-watchdog` from `pkgs/nixshare-watchdog.nix` | Override to pin or patch the executable. |
+
+### `nixshare.health.*`
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `health.enable` | bool | `true` | Runs `nixshare-health.timer` / `.service`. |
+| `health.pollIntervalSec` | positive integer | `60` | Probe interval, measured from the end of the previous tick (`OnUnitInactiveSec`). |
+| `health.degradedLatencyMs` | positive integer | `500` | Either probe taking longer than this counts the share as degraded. |
+| `health.probeTimeoutSec` | positive integer | `10` | Hard bound on each of the two probes; a timeout counts as degraded. |
+| `health.probeUser` | null or string | `null` | Local identity for the two read-only probes (useful with `root_squash`); recovery stays root. |
+| `health.consecutiveFailures` | positive integer | `3` | Degraded ticks required before recovery is considered. |
+| `health.cooldownSec` | positive integer | `900` | Minimum interval between recovery attempts for the same peer. |
+| `health.recovery` | enum: `alert`, `reset-client` | `alert` | Report only, or opt into rebuilding the shared NFS client. |
+| `health.resetTeardownTimeoutSec` | positive integer | `30` | Bounded wait for the old NFS client, volumes and TCP/2049 transports to disappear during `reset-client`. |
+| `health.stateDir` | path | `/run/nixshare` | Cross-tick state directory (failure counters, cooldown stamps, teardown markers). |
+| `health.alertCommand` | null or string | `config.nixshare.watchdog.alertCommand` | Alert command, same contract as the watchdog's. |
+| `health.recoveryTimeoutSec` | positive integer | `300` | `TimeoutStartSec` for `nixshare-health.service`. |
+| `health.package` | package | `nixshare-health` from `pkgs/nixshare-health.nix` | Override to pin or patch the executable. |
+
+### `nixshare.fscache.*` — FS-Cache client provider
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `fscache.enable` | bool | `false` | Runs the local cachefilesd daemon required by NFS shares that set `fsc`. |
+| `fscache.cacheDir` | string | `"/var/cache/fscache"` | Absolute backing directory; asserted to start with `/`. |
+| `fscache.tag` | string matching `[A-Za-z0-9_.-]+` | `"nixshare"` | cachefilesd cache tag. |
+| `fscache.watermarks.brun` | integer in `[0,100]` | `25` | Free-space percentage at which object acceptance resumes. |
+| `fscache.watermarks.bcull` | integer in `[0,100]` | `23` | Free-space percentage at which culling begins. |
+| `fscache.watermarks.bstop` | integer in `[0,100]` | `21` | Free-space percentage at which allocation stops. |
+| `fscache.watermarks.frun` | integer in `[0,100]` | `10` | Free-inode percentage at which acceptance resumes. |
+| `fscache.watermarks.fcull` | integer in `[0,100]` | `7` | Free-inode percentage at which culling begins. |
+| `fscache.watermarks.fstop` | integer in `[0,100]` | `3` | Free-inode percentage at which allocation stops. |
+| `fscache.extraConfig` | lines | `""` | Additional `cachefilesd.conf` directives appended after the managed entries. |
+
+The watermarks are asserted to satisfy `brun > bcull > bstop` and
+`frun > fcull > fstop`. A share with `cacheSettings.fsc = "true"` fails
+evaluation unless this daemon is enabled.
+
+### `nixshare.nfsClient.*`
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nfsClient.delegationWatermark` | null or positive integer | `null` | Sets the client-global `nfsv4.delegation_watermark` module parameter; `null` leaves the kernel default. |
+
+When set, the provider writes `modprobe.d/nixshare-nfs.conf` and starts
+`nixshare-nfs-client-tunables.service` to write the value to the
+already-loaded module.
+
+### `nixshare.server.nfs.*` — NFSv4 server provider (NixOS only)
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `server.nfs.enable` | bool | `false` | Enables kernel NFSv4 export, idmapd domain, firewall scoping, and the reconcile unit. |
+| `server.nfs.domain` | string | required | NFSv4 idmapd Domain; must match the clients. |
+| `server.nfs.sharenfs` | attribute set of string | required | ZFS dataset name to `sharenfs` property value. Keys must match `[A-Za-z0-9_.:/-]+` (asserted). |
+| `server.nfs.nproc` | integer | `64` | `services.nfs.server.nproc` kernel thread count. |
+| `server.nfs.cpuWeight` | integer | `200` | cgroup v2 `CPUWeight` for `nfs-server.service`. |
+| `server.nfs.ioWeight` | integer | `200` | cgroup v2 `IOWeight` for `nfs-server.service`. |
+| `server.nfs.leaseTime` | positive integer | `90` | NFSv4 lease time in seconds. |
+| `server.nfs.graceTime` | positive integer | `90` | NFSv4 grace period in seconds. |
+| `server.nfs.trustedInterfaces` | list of string | `[ "br0" "tailscale0" ]` | Interfaces on which the firewall opens TCP/2049. |
+
+`sharenfs` values containing the exact comma-delimited `crossmnt` option cause
+the reconciler to set `sharenfs=off` on undeclared descendant filesystems
+before reapplying the declarations. Explicit child declarations are preserved.
+
+### `nixshare.server.cifs.*` — SMB server provider (NixOS only)
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `server.cifs.enable` | bool | `false` | Enables Samba, discovery, firewall scoping, and the reconcile unit. |
+| `server.cifs.sharesmb` | list of string | `[ ]` | ZFS datasets to set `sharesmb=on`; descendant datasets are then set back to `off`. Names must match `[A-Za-z0-9_.:/-]+` (asserted). |
+| `server.cifs.netbiosName` | string | required | NetBIOS name announced by the server. |
+| `server.cifs.workgroup` | string | `"WORKGROUP"` | SMB workgroup name. |
+| `server.cifs.trustedInterfaces` | list of string | `[ "br0" "tailscale0" ]` | Interfaces on which the firewall and Avahi discovery are opened. |
+| `server.cifs.discoveryAddress` | null or string | `null` | Pins the `services.samba-wsdd` interface; `null` leaves wsdd on all interfaces. |
+
+The provider never seeds SMB passwords; authentication is supplied per Unix
+user with `smbpasswd`.
+
+### `nixshare.systemManager.*` — system-manager host
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `systemManager.packageReconcilerUnit` | null or string | `null` | Optional host unit that installs the declared Arch packages; nixshare's ownership unit runs after and requires it. |
+
+### `nixshare.applications.<name>.*` — cluster declarations
+
+These options exist in `nixidyModules.nixshare`. They share the `nixshare`
+namespace with the host options but are never evaluated together: the host
+options are NixOS/system-manager modules, and these are nixidy modules.
+
+`nixshare.applications` is an attribute set of submodules. `app` selects from
+the catalogue and the declaration key names the workload. Rows marked
+*factory* are declared by the `nixk3s` consumer factory that builds this
+module; the remaining rows are added or overridden by `modules/cluster.nix`.
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `app` | enum: `pingvin`, `versitygw`, `syncthing` (factory) | required | Which catalogued application this declaration is. |
+| `version` | string | required | Image tag, required with no default. |
+| `namespace` | string (factory) | `nixshare.clusterPlatform.namespace` | Namespace the workload's objects are rendered into. |
+| `project` | string (factory) | `nixshare.clusterPlatform.project` | Argo CD project for the rendered Application. |
+| `enable` | bool | `true` | Set `false` to park a declaration without rendering it. |
+| `objectName` | null or string | `null` | Name the objects carry when it differs from the declaration key. |
+| `adopt` | bool | `false` | Ask the delivery layer for server-side apply and server-side diff. |
+| `createNamespace` | bool | `false` | Whether this workload anchors its namespace; at most one workload per namespace may. |
+| `slot` | null or unsigned integer | `null` | Position in the fleet's ordered identity space. |
+| `exposure` | enum: `internal`, `nb`, `public` | `internal` | Reachability class of the workload. |
+| `scaling` | enum: `always`, `scale-to-zero` | `always` | Whether the workload may idle to zero replicas. |
+| `wake` | null or enum: `keda`, `sablier` | `null` | Wake front for a scale-to-zero workload. |
+| `state` | attribute set of submodule | `{ }` | Backing for each directory the catalogue says the application writes. |
+| `state.<key>.claim` | null or string | `null` | Name of an existing PersistentVolumeClaim. |
+| `state.<key>.hostPath` | null or string | `null` | Directory on the node. |
+| `state.<key>.readOnly` | bool | `false` | Whether the mount is read-only. |
+| `credentials` | attribute set of submodule | `{ }` | Secret holding each credential the catalogue names. |
+| `credentials.<key>.secret` | string | the credential key | Name of an existing Secret. |
+| `credentials.<key>.keys` | attribute set of string | `{ }` | Variable name to key inside the Secret. |
+| `env` | attribute set of string | `{ }` | Plain environment variables this deployment adds. |
+| `envFromSecrets` | list of string | `[ ]` | Secrets loaded wholesale with `envFrom`. |
+| `secretEnv` | attribute set of submodule | `{ }` | Additional per-variable references to Secrets. |
+| `secretEnv.<VAR>.secret` | string | required | Name of an existing Secret. |
+| `secretEnv.<VAR>.key` | string | required | Key inside that Secret. |
+| `resources` | submodule | `{ }` | CPU and memory requested and limited by this deployment. |
+| `resources.cpu.request` | null or string | `null` | Scheduler request, e.g. `"50m"`. |
+| `resources.cpu.limit` | null or string | `null` | CPU ceiling. |
+| `resources.memory.request` | null or string | `null` | Scheduler request, e.g. `"64Mi"`. |
+| `resources.memory.limit` | null or string | `null` | Memory ceiling. |
+| `args` | list of string | `[ ]` | Arguments added between the catalogue's flags and its positional tail. |
+| `image` | null or string | `null` | Whole image reference, overriding repository and version. |
+
+The module asserts, among other things: every directory the catalogue names is
+backed; each backing is exactly one of `claim` or `hostPath`; every credential
+the catalogue names is supplied with exactly the variables it reads; a Secret
+is not named twice across `credentials`, `envFromSecrets`, and `secretEnv`;
+`scale-to-zero` is refused for an application the catalogue says must not
+idle; at most one workload per namespace may set `createNamespace`; and slots
+are unique. A `scale-to-zero` workload with no `wake` produces a warning, not
+an error.
+
+### `nixshare.clusterPlatform.*` and cluster reports
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `clusterPlatform.namespace` | string (factory) | `"nixshare"` (`mkDefault`) | Default namespace for workloads that do not set one. |
+| `clusterPlatform.project` | string (factory) | `"nixshare"` (`mkDefault`) | Default Argo CD project for rendered Applications. |
+| `clusterSlots` | read-only report (factory) | — | Declaration key to slot. |
+| `renderedByGrammar` | read-only list (factory) | — | Workloads rendered through the grammar. |
+| `renderedDirectly` | read-only list (factory) | — | Workloads rendered outside the grammar. |
+| `notRendered` | read-only list (factory) | — | Declarations that render nothing. |
+
+### Recognized `cacheSettings` keys
+
+NFS (`modules/providers/nfs.nix`):
+
+| Key | Default | Purpose |
+|---|---|---|
+| `nfsvers` | `"4.2"` | NFS protocol version. |
+| `timeo` | `"50"` | RPC retry timeout in deciseconds. |
+| `retrans` | `"3"` | RPC retransmission count. |
+| `actimeo` | `"60"` | Attribute-cache timeout in seconds. |
+| `lookupcache` | `"positive"` | Lookup-cache policy. |
+| `nconnect` | `"8"` | Number of connections per mount. |
+| `fsc` | `"false"` | `"true"` adds `fsc` and requires the fscache provider. |
+| `softreval` | `"false"` | `"true"` adds `softreval`. |
+
+The NFS base options are `nfsvers`, `soft`, `timeo`, `retrans`, `noatime`,
+`_netdev`, `nofail`, `actimeo`, `lookupcache`, and `nconnect`, followed by
+`fsc` / `softreval` when requested, then `extraOptions`. Mounts are always
+`soft`, never `hard`.
+
+CIFS (`modules/providers/cifs.nix`):
+
+| Key | Default | Purpose |
+|---|---|---|
+| `vers` | `"3.1.1"` | SMB protocol version. |
+| `cache` | `"strict"` | SMB cache mode; `loose` is opt-in per share. |
+
+The CIFS base options are `vers`, `cache`, `noatime`, `_netdev`, `nofail`, and
+either `credentials=<credentialsFile>` or `guest`, then `extraOptions`.
+
+Unrecognized keys are ignored by the provider for that protocol; use
+`extraOptions` for anything else.
+
+## How the watchdog works
+
+`nixshare-watchdog` (`pkgs/nixshare-watchdog.nix`) is a shell tool run by
+`nixshare-watchdog.service` (`Type = "oneshot"`, root, no sandboxing) and
+started every `watchdog.pollIntervalSec` by `nixshare-watchdog.timer`. It
+reads `/etc/nixshare/watchdog.json`, which contains only
+`(name, mountpoint, automountTimeoutSec)` triples plus the optional alert
+command. On every tick, for every configured share:
+
+1. Resolve the mountpoint with `systemd-escape --path --suffix=mount`.
+2. Skip the share unless `systemctl show -p ActiveState --value` reports
+   `activating`.
+3. Compute elapsed time from `InactiveExitTimestamp`.
+4. When elapsed time is at least the share's `automountTimeoutSec`, run
+   `umount -f -l "$mountpoint"` directly. It does not stop the unit or wait for
+   the blocked mount helper: a mount attempt stuck in an uninterruptible wait
+   cannot be killed, and the lazy force-unmount detaches the mountpoint at the
+   VFS level.
+5. Run `systemctl reset-failed`, then send the alert if one is configured.
+
+The watchdog is protocol-blind; it never reads the share's `protocol`. A failed
+alert command does not block or undo the unmount.
+
+## How the health monitor works
+
+`nixshare-health` (`pkgs/nixshare-health.nix`) covers a mount that is
+`active` and readable but whose operations take seconds. The watchdog cannot
+see this state because the unit never leaves `active`. The service is also
+`Type = "oneshot"`, root, and unsandboxed; its `TimeoutStartSec` comes from
+`health.recoveryTimeoutSec`.
+
+For each peer group, each tick:
+
+1. Probe each share whose unit is `active` with two read-only operations,
+   each bounded by `probeTimeoutSec`: a `stat()` of a name that cannot exist
+   (so `lookupcache=positive` cannot serve it from cache), and a names-only
+   `ls -U1 --color=never` of the mountpoint. A probe exceeding
+   `degradedLatencyMs`, a failed directory scan, or a probe timeout counts the
+   share as degraded. With `probeUser` set, both
+   probes run under that identity via `setpriv`; all decisions and recovery
+   remain root.
+2. Require `consecutiveFailures` consecutive degraded ticks before acting.
+3. Check the peer's own port (TCP/2049 for NFS, 445 for CIFS) with a
+   `/dev/tcp` connect. If the server is unreachable, alert and stop: a server
+   outage is not a client wedge.
+4. Respond according to `recovery`:
+   - `alert` reports and takes no action.
+   - `reset-client` is NFS-only and explicitly opt-in. It stops every mount
+     and automount of the peer, stops `cachefilesd` if running, unloads the
+     `cachefiles` module, and waits up to `resetTeardownTimeoutSec` for the
+     captured NFS client, volume rows, and live TCP/2049 transports to
+     disappear. The mounts are then restored, starting every automount before
+     starting any mount. If kernel state remains, it reports `RESET
+     INCOMPLETE` rather than claiming a successful reset.
+   `cooldownSec` rate-limits both recovery and alert-only notifications.
+
+`reset-client` refuses to run when any live mount of the same server lies
+outside the declared shares. NFS keeps one `nfs_client` per server, shared by
+every mount of it; an undeclared mount keeps the refcount above zero, so the
+reset would stop everything and still not destroy the client. Coverage is
+judged by subtree: a mount at or beneath a declared mountpoint is owned by
+that share. A teardown marker under `health.stateDir` is retained until every
+restore step succeeds; `ExecStopPost` runs `nixshare-health --heal-only` to
+replay an interrupted teardown.
+
+## Server-side exports
+
+`nixshare.server.nfs` enables `services.nfs.server` with NFSv4.0, 4.1, and 4.2
+only (versions 2 and 3 are disabled), sets the idmapd domain, opens TCP/2049 on
+`trustedInterfaces`, and runs `nfs-shares-apply.service`. That oneshot applies
+each declared `sharenfs` value with `zfs set sharenfs=...` and then
+`zfs share -a`. Under a `crossmnt` root it first sets undeclared descendants to
+`sharenfs=off`, because ZFS property inheritance would otherwise materialize
+every descendant as a separate export. It is tolerant of a pool that is not
+yet imported.
+
+`nixshare.server.cifs` enables Samba with usershares, nmbd, `samba-wsdd`, and
+Avahi, opens the SMB and discovery ports on `trustedInterfaces`, and runs
+`smb-shares-apply.service`. That oneshot sets `sharesmb=on` for each declared
+tree, sets every descendant back to `sharesmb=off`, and then `zfs share -a`.
+It also orders `zfs-share.service` after `samba-smbd.service`, because upstream
+OpenZFS orders it after a unit name that does not exist on NixOS.
+
+Both server providers are `nixosModules`-only; there is no system-manager
+equivalent for `services.nfs.server`, `services.samba`, `services.avahi`, or
+`services.samba-wsdd`. They are independent of the client schema: a host can
+export without importing `nixshare.shares`, and vice versa.
+
+## Cluster applications
+
+`nixidyModules.nixshare` is a translator, not a renderer. It defines workloads
+into `nixk3s.apps`; the `nixk3s` grammar renders the Argo CD Application,
+Namespace, Deployment, and Service, and this module renders no Kubernetes
+object of its own. The grammar module must be imported alongside it.
+
+The catalogue in `lib/applications.nix` holds facts about the software
+everywhere: image repository, ports, the paths inside the container it writes,
+whether each path may be created empty, which directories need a write probe,
+which environment variables a credential is read from, whether idling is safe,
+readiness/liveness budgets, kernel privileges (or `null` when unestablished),
+and the positional words a command line must end with. A declaration supplies
+the cluster-specific half: which claim or node path backs each directory,
+which Secret and key hold each credential, CPU and memory budgets, added
+arguments, a whole image reference, object naming, adoption, namespace
+anchoring, slot, exposure, scaling, and wake front.
+
+The catalogue holds three applications: `pingvin` (file sharing),
+`versitygw` (S3 gateway over a POSIX tree), and `syncthing` (peer-to-peer
+folder replication).
+
+## Checks and tests
+
+`checks.<system>` are derivations built by `nix flake check`. Each fails if
+its property does not hold.
+
+| Check | Systems | What it verifies |
+|---|---|---|
+| `nixshare-sharenfs-injection-guard` | both | An ordinary `sharenfs` dataset name evaluates; a hostile name is rejected by assertion; the rendered `nfs-shares-apply` script for a hostile name is byte-exact against an independently built, fully escaped expected script; and a `crossmnt` declaration renders the descendant-collapse branch. |
+| `nixshare-client-provider-contract` | both | Evaluating the core plus all three NixOS client providers yields `nfs-utils` and `cifs-utils` in `archPackages`, `cachefilesd` in `aurPackages` and not in `archPackages`, NFS and CIFS in `boot.supportedFilesystems`, `services.cachefilesd.enable`, and the default `health.recovery = "alert"`. |
+| `nixshare-system-manager-provider-contract` | both | The same package and cache intent through the system-manager modules, plus the ordering links between the package-ownership unit and the cachefilesd reconcile unit. |
+| `nixshare-syncthing-contract` | both | `syncthing.enable = true` adds `syncthing` to `archPackages` and not to `aurPackages`; `false` contributes no packages. It is evaluated with no shares and no provider modules. |
+| `nixshare-health-clean-path-contract` | both | Inspects the rendered `nixshare-health` executable: absolute Bash path, `gawk` and `gnugrep` on its PATH, the names-only directory probe, the `setpriv` probe path, absence of `ls -la`, absence of direct mount-unit restarts, and the TERM trap. |
+| `nixshare-health-reset-behavior` | both | Runs the reset/restore fixture scripts against stubbed system state: NFS client and transport teardown detection, complete versus retained teardown, restore ordering (cachefilesd, then all automounts, then mounts), idempotent retry, and orphan replay. |
+| `cluster-eval` | `x86_64-linux` | Evaluates the cluster module through nixidy and the real `nixk3s.apps` grammar: the example surface renders, an empty surface renders nothing, every refusal fires with the expected message exactly once, catalogue integrity holds for every entry, and the warning cases behave as described. |
+| `cluster-render` | `x86_64-linux` | Renders `examples/all/values.nix` and reads the YAML back with `yq-go`: rendered workload set, ports and protocols, `Recreate` strategies, mount paths and `hostPath` types, claim-backed volumes, the write-probe init container, credential references without literal values, command-line ordering, probes, security context absence, resources, and Services with no pinned addresses. |
+
+The shell files in `tests/` are fixtures, not a separate test runner. They are
+embedded into the `nixshare-health-reset-behavior` check with
+`builtins.readFile`.
+
+In CI, `.ci/run-cached.sh` runs the ccid check selections. It accepts
+`native,list` or `native,eval,list`; `.ci/jobs.json` currently selects
+`native` and `list` for the `verify` job. The `list` mode shows the available
+native checks, and `eval` evaluates every declared system without building it,
+including `aarch64-linux`; no ARM derivation is built.
 
 ## Security
 
-`nixshare-watchdog.service` runs as **root, with no sandboxing directives**
-— no `ProtectSystem`, no `ProtectHome`, no `PrivateTmp`, none of the usual
-NixOS-module hardening. This is deliberate, not an oversight: the unit's
-entire purpose is a `umount -f -l` call that must land on the **host's
-real, shared mount namespace** — the one the user's actual login session
-is stuck in. Systemd's usual sandboxing directives achieve their
-protection by giving a unit its own *private* mount namespace (slave
-propagation: changes on the host flow in, but the unit's own mount/unmount
-calls never flow back out) — silently turning every force-unmount into a
-no-op as far as the real, stuck session is concerned. Root and unsandboxed
-here is load-bearing, not lax.
+`nixshare-watchdog.service` and `nixshare-health.service` both run as root with
+no sandboxing directives. This is deliberate. The watchdog's `umount -f -l`
+must land in the host's shared mount namespace; systemd's namespace-based
+protections would give the unit a private mount namespace and silently turn
+the force-unmount into a no-op. The health monitor performs the same kind of
+unmount, stops and starts mount and automount units, and unloads the
+`cachefiles` module, all of which require the host namespace and elevated
+privileges.
 
-Every other nixshare-managed unit (`systemd.mounts`/`.automounts` entries
-built by the provider modules) carries no elevated privilege beyond what
-the kernel's own `mount.nfs`/`mount.cifs` helpers already require — the
-same privilege level any ordinary `fstab`-driven mount runs at.
+The generated `systemd.mounts` and `systemd.automounts` entries carry no
+privilege beyond what the kernel's `mount.nfs` / `mount.cifs` helpers already
+require.
+
+## Non-goals
+
+- **A resident watchdog daemon.** Both monitors are timer-driven oneshots that
+  keep no process state between ticks; the little cross-tick health state
+  lives in files under `health.stateDir`.
+- **Retrying or backing off a failed mount.** That is left to `nofail`,
+  `_netdev`, and the automount trigger.
+- **Address-resolution logic.** `peer` is a name; nixshare performs no IP or
+  hostname failover of its own.
 
 ## Repository layout
 
 | Path | What |
 |---|---|
-| `flake.nix` | Core plus NFS, CIFS, and FS-Cache client providers for NixOS and system-manager; NixOS-only export providers; checks and packages |
-| `modules/core.nix` | `shares`/`watchdog` schema, provider registry, watchdog timer + JSON render |
-| `modules/providers/nfs.nix` | NFS `systemd.mounts`/`.automounts` generation |
-| `modules/providers/cifs.nix` | CIFS `systemd.mounts`/`.automounts` generation |
-| `modules/providers/fscache.nix` | Portable FS-Cache policy schema and package intent |
-| `modules/nixos/`, `modules/system-manager/` | Plane-specific native filesystem/cache implementations |
-| `pkgs/nixshare-watchdog.nix` | The watchdog script itself (real logic, see "How the watchdog works") |
-| `lib/applications.nix` | The cluster catalogue: what each byte-moving application IS, wherever anyone runs it |
-| `modules/cluster.nix` | The cluster translator — defines into `nixk3s.apps`, renders no Kubernetes object of its own |
-| `checks/` | The cluster surface's own checks: what it resolves, what it refuses, what it renders |
-| `examples/all/values.nix` | Placeholder values the render check evaluates against — nothing in it is real |
-| `experiments/` | Throwaway trials, dated Question/Hypothesis/Method/Status entries |
-| `studies/` | Write-ups that changed a decision |
-| `CONTRIBUTING.md` | The provider contract, concretely |
+| `flake.nix` | Module, package, lib, and check outputs for both supported systems |
+| `modules/core.nix` | `shares`, `watchdog`, and `health` schema; provider registry; timers; JSON renders |
+| `modules/providers/nfs.nix` | NFS mount/automount generation and `cacheSettings` interpretation |
+| `modules/providers/cifs.nix` | CIFS mount/automount generation and `cacheSettings` interpretation |
+| `modules/providers/fscache.nix` | Shared FS-Cache policy schema and package intent |
+| `modules/providers/nfs-server.nix` | NFSv4 export provider |
+| `modules/providers/cifs-server.nix` | Samba SMB export provider |
+| `modules/nixos/` | NixOS adapters over the client providers |
+| `modules/system-manager/` | system-manager adapters, including Arch package ownership |
+| `modules/zfs-names.nix` | Shared ZFS dataset-name predicate used by both server providers |
+| `modules/cluster.nix` | Cluster translator defining into `nixk3s.apps` |
+| `lib/applications.nix` | The cluster catalogue |
+| `pkgs/nixshare-watchdog.nix` | The watchdog executable |
+| `pkgs/nixshare-health.nix`, `pkgs/nixshare-health-reset.sh`, `pkgs/nixshare-health-restore.sh` | The health monitor and its teardown/restore helpers |
+| `checks/cluster-eval.nix`, `checks/cluster-render.nix` | The cluster checks |
+| `examples/all/values.nix` | Placeholder values for the cluster render check; nothing in it is real |
+| `tests/` | Shell fixtures embedded into the health checks |
+| `experiments/` | Throwaway trials and open questions |
+| `CONTRIBUTING.md` | The provider contract |
 | `LICENSE-MIT`, `LICENSE-APACHE` | MIT OR Apache-2.0 |
-
-## Server-side exports
-
-`nixosModules.nfs-server-provider` / `.cifs-server-provider`
-(`nixshare.server.nfs` / `.cifs`) export a ZFS `sharenfs`/
-`sharesmb`-carried tree matrix — kernel NFSv4 (idmapd Domain, firewall
-scoping, a reconcile oneshot) and Samba (usershares, wsdd/avahi
-discovery, the same reconcile pattern). Deliberately **not** the fancier
-unified `nixshare.exports.<name>` schema once speculated here as
-the "natural v2 shape" — these two providers are a direct relocation of a
-real, already-running production module, kept close to its original
-shape rather than redesigned, so a unified unmount/export schema
-generalizing across drastically different NFS/Samba option surfaces
-remains a possible future refinement, not something either provider
-commits to today. nixosModules-only: `services.nfs.server`/
-`services.samba`/`services.avahi`/`services.samba-wsdd` have no
-system-manager equivalent.
-
-### The whole path, server to client — read this before reasoning about coverage
-
-The two halves compose into one chain, and the middle of it is not obvious
-from either end. Written out once, explicitly, because reasoning from the
-usual NFS assumptions gets it wrong:
-
-```
-  Nix declares          nixshare.server.nfs.sharenfs = { "pool/tree" = "rw=…,crossmnt"; … }
-        │
-        ▼
-  reconcile oneshot     zfs set sharenfs=<value> pool/tree   →   zfs share -a
-        │
-        ▼
-  ZFS owns the table    /etc/exports.d/zfs.exports        ← the ONLY writer
-                        /etc/exports stays EMPTY          ← by design, not omission
-        │
-        ▼
-  reconcile descendants inherited sharenfs is made locally `off` on undeclared
-                        ZFS filesystems below each crossmnt root; zvols and
-                        explicitly declared children are skipped
-        │
-        ▼
-  client mounts a share nixshare.shares.<name> → one .mount/.automount unit
-        │
-        ▼
-  crossmnt does the rest the kernel IMPLICITLY exports each child with the
-                        parent's options and synthesizes a client mount when a
-                        process walks into a child dataset. No unit, no
-                        FragmentPath, nothing declares it — and nothing can.
-```
-
-Three consequences that repeatedly mislead people (and did mislead this
-project's own tooling until it was fixed):
-
-1. **There is no `/etc/exports` to reconcile against, and that is correct.**
-   The pool carries the shares as properties; the definition is the asset.
-   Looking for a split between Nix and ZFS here finds nothing, because Nix
-   *sets the ZFS property* — it does not compete with it.
-
-2. **A client will have far more mounts of a server than it declares shares,
-   and the number grows as the tree is browsed.** One real client went from
-   7 to 53 to 124 live mounts of a single server within hours, against 9
-   declared shares. This is normal, healthy `crossmnt` behaviour — not drift,
-   not misconfiguration, and not something to "fix" by declaring more shares.
-
-3. **Therefore coverage is judged by SUBTREE, never by exact mountpoint.** A
-   mount at or beneath a declared share is owned by that share: tearing the
-   share's subtree down removes it, and it returns on the next traversal.
-   Only a mount of the same server living *outside* every declared share is a
-   real coverage gap. The health monitor's stray check applies exactly this
-   rule; comparing raw mountpoint strings instead would report a hundred-plus
-   phantom gaps on a correctly-configured host and refuse recovery forever.
-
-## Cluster applications
-
-The share modules above make somebody else's filesystem appear on this host. The
-other half of the same subject is a server that hands a filesystem *out* — a file
-someone is given a link to, a tree served as S3 objects, a folder another device
-reconciles against. `nixidyModules.nixshare` declares those, and they are the same
-subject rather than a second one: what they all have in common is doing something
-**to** bytes while being indifferent to what the bytes mean. Anything that reads
-its own content — a document store, a photo library, a wiki — belongs elsewhere.
-
-It is a **translator, not a renderer**. The app grammar in
-[nixk3s](https://github.com/corbet-nix/nixk3s-corbet-ch) already turns "an image,
-these ports, this exposure class, these directories" into an Argo CD Application, a
-Namespace, a Deployment and a Service. This module defines into that grammar and
-emits no Kubernetes object of its own; what it adds is the part the grammar cannot
-know — what these particular applications *are*.
-
-`lib/applications.nix` holds only what is true of the software wherever anyone runs
-it, and a declaration holds what is true of one cluster. Neither can supply the
-other's half, and that is enforced rather than trusted: the catalogue says *where*
-inside the container a directory lives and only a declaration can say what backs it;
-the catalogue says *which environment variable* a credential is read from and only a
-declaration can name the Secret. Whether a directory may be created empty is the
-catalogue's alone — that question has a silent wrong answer in both directions (an
-object gateway pointed at an empty backend reports every bucket as gone; a sync
-client pointed at an empty identity directory quietly becomes a different device),
-and it is a fact about the software rather than about anybody's cluster.
-
-The same split decides everything else the surface grew. The catalogue holds the
-words a command line must *end* with, because an application that reads its
-operands off the end of `argv` cannot have a deployment's own flag appended after
-them — so a declaration's arguments land between the catalogue's flags and its
-positional tail rather than at the end of one list. It holds what a process needs
-from the **kernel**, because "this software needs no Linux capability and runs no
-setuid helper" is true wherever it runs; where nobody has established that, the
-entry is `null` and *no* `securityContext` is rendered, which is not the same as
-rendering permission denied — an application whose live container carries no
-hardening keeps carrying none until somebody measures it.
-
-A declaration holds the rest: how much cpu and memory this cluster is willing to
-give the workload (only those two — everything else a container can request is the
-name of something a particular cluster installed); the name its objects already
-carry, for a workload that predates the declaration and whose Deployment selector
-is immutable; whether those objects are being *adopted* rather than created, which
-renders the Application with server-side apply and diff so Argo compares against
-what the API server actually holds; and the variables a deployment adds around an
-application out of Secrets the catalogue knows nothing about — a tenant below a
-root credential, a reconciler's key — named one at a time rather than loaded
-wholesale. None of those is a fact about the software, so none of them is in the
-catalogue: the same application is adopted on the cluster that has been running it
-and created from nothing on the next one.
-
-## Non-goals (v1)
-
-- **A resident watchdog daemon.** The watchdog is a systemd timer +
-  stateless oneshot, not a long-running process — see
-  `pkgs/nixshare-watchdog.nix`'s own header comment for why that's
-  sufficient here and doesn't need nixnetd's own "resident daemon"
-  treatment.
-- **Retrying or backing off a genuinely failed mount itself.** That's
-  `nofail`/`_netdev`/the automount trigger's own job (and, at the address
-  level, nixnet's). The watchdog's job is narrower: notice an
-  establish attempt has overstayed its welcome and get it out of the way,
-  nothing more.
-- **Any address-resolution logic.** Explicitly out of scope, permanently
-  — that's what pairing `peer` with nixnet is *for*. nixshare will never
-  grow its own IP/hostname failover.
-
-## Related projects
-
-nixshare is one of several small, independently-usable open-source
-projects sharing a common design system:
-[nixnet](https://github.com/corbet-nix/nixnet-corbet-ch) (declarative
-multi-uplink networking and peer address failover — nixshare's own
-intended pairing for the `peer` field),
-[nixpush](https://github.com/corbet-nix/nixpush-corbet-ch) (provider-
-agnostic notification dispatch — nixshare's own intended pairing for
-watchdog alerts), and
-[nixram](https://github.com/corbet-nix/nixram-corbet-ch) (memory-
-pressure tuning by declared level), among others. nixshare's own niche is
-making one filesystem reachable from somewhere else — client mounts +
-stuck-automount recovery, server-side NFS/CIFS exports, and the
-cluster-side applications that hand a tree out over some other protocol
-entirely — usable alongside any of them, or standalone with a plain
-hostname/IP in `peer` and no alerting configured at all.
-
-## Status
-
-The core schema, client NFS/CIFS/FS-Cache providers, two server providers
-(NFS/CIFS), and the watchdog are implemented for real per the settled design — real
-`systemd.mounts`/`.automounts` generation, a real force-lazy-unmount
-watchdog with genuine stuck-attempt detection logic, real `services.nfs.server`/
-`services.samba` exports, not stubs. The server-side providers are a
-direct relocation of an already-running production module (see
-[Server-side exports](#server-side-exports)); the client-side providers
-have run across real hosts since their own introduction.
-The cluster surface is newer and is verified differently: it renders no
-manifest of its own, so what its checks prove is that it resolves through
-the real app grammar, that every guard it claims to make actually fires,
-and that the rendered bytes say what the catalogue says. Two of the three
-catalogued applications have their probe budgets read off running
-deployments; the third's come from the recipe that packaged it and are
-recorded as such in the catalogue rather than presented as measurements.
-`experiments/README.md` tracks every default and assumption that's
-reasoned, not yet measured, against a
-real deployment.
-
 
 ## Licence
 
