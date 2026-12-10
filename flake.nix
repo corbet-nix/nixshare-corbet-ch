@@ -206,10 +206,10 @@
           # ---- layer (a): the eval-time assertion -----------------------
           goodEval =
             builtins.tryEval
-              (mkNfsServerEval { "solid/shares/example" = "rw=@100.64.99.0/24"; }).config.system.build.toplevel;
+              (mkNfsServerEval { "tank/shares/example" = "rw=@192.0.2.0/24"; }).config.system.build.toplevel;
           badEval =
             builtins.tryEval
-              (mkNfsServerEval { "solid/shares/example; rm -rf /" = "rw=@100.64.99.0/24"; })
+              (mkNfsServerEval { "tank/shares/example; rm -rf /" = "rw=@192.0.2.0/24"; })
               .config.system.build.toplevel;
 
           # ---- layer (b): the rendered applyScript text -----------------
@@ -218,8 +218,8 @@
           # classic shell-injection vectors -- historically proven to
           # actually execute `touch /tmp/PWNED_SEMI` and
           # `touch /tmp/PWNED_TICK` as root against the pre-fix script.
-          hostileTree = "solid/shares/x; touch /tmp/PWNED_SEMI; touch `/tmp/PWNED_TICK`";
-          hostileVal = "rw=@100.64.99.0/24";
+          hostileTree = "tank/shares/x; touch /tmp/PWNED_SEMI; touch `/tmp/PWNED_TICK`";
+          hostileVal = "rw=@192.0.2.0/24";
 
           renderedScript =
             (mkNfsServerEval { "${hostileTree}" = hostileVal; })
@@ -238,10 +238,10 @@
           # from the hostile-name case above: that case has no crossmnt token,
           # so it proves the old rendering stays byte-exact while this one
           # proves the new branch is actually present in the rendered unit.
-          crossmntTree = "solid/shares";
-          crossmntVal = "rw=@100.64.99.0/24,crossmnt";
+          crossmntTree = "tank/shares";
+          crossmntVal = "rw=@192.0.2.0/24,crossmnt";
           explicitChild = "${crossmntTree}/special";
-          explicitChildVal = "ro=@100.64.99.0/24";
+          explicitChildVal = "ro=@192.0.2.0/24";
           crossmntScript =
             (mkNfsServerEval {
               "${crossmntTree}" = crossmntVal;
