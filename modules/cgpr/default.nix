@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # cgpr: keep the Git clone tree of this machine identical with one peer machine (never commits, merges or pushes).
 # Plane-neutral module (NixOS and system-manager both provide environment.etc and systemd.services), exported as
-# nixosModules.cgpr and systemManagerModules.cgpr. The flake applies it to the cgpr source tree (`cgprSrc`), the
-# default of `package`. Declares nixshare.cgpr; disabled by default.
-{ cgprSrc }:
+# nixosModules.cgpr and systemManagerModules.cgpr; `package` defaults to the released binary (pkgs/cgpr).
+# Declares nixshare.cgpr; disabled by default.
 { config, lib, pkgs, ... }:
 let
   name = "cgpr"; # the one name binding of this module: unit names, option path, runtime dir, config dir
@@ -42,7 +41,7 @@ in
 {
   options.nixshare.${name} = {
     enable = lib.mkEnableOption "keeping the clone tree identical with one peer machine (never commits, merges or pushes)";
-    package = lib.mkOption { type = lib.types.package; default = pkgs.callPackage ../../pkgs/cgpr { src = cgprSrc; }; description = "The tool."; };
+    package = lib.mkOption { type = lib.types.package; default = pkgs.callPackage ../../pkgs/cgpr { }; description = "The tool."; };
     self = lib.mkOption { type = lib.types.str; description = "This host's name inside the refs/sync/<name>/ namespace."; };
     peer = lib.mkOption { type = lib.types.str; description = "The peer's name in the same namespace (what the peer sets as its own `self`)."; };
     user = lib.mkOption { type = lib.types.str; description = "Owner of the clones; the daemon runs as this user with two ambient capabilities."; };

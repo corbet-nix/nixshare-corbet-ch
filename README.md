@@ -22,7 +22,8 @@ degraded to seconds per RPC.
   caller-supplied ZFS `sharenfs` / `sharesmb` matrix through reconcile oneshots.
 - **Clone-tree sync** — `nixshare.cgpr` runs cgpr, which keeps the Git clone
   tree of a machine identical with one peer machine (it never commits, merges
-  or pushes); the package is built from the pinned cgpr source.
+  or pushes); the package is cgpr's released static binary (x86_64 Linux),
+  fetched by version and checksum.
 - **Cluster applications** — `nixidyModules.nixshare` defines three catalogued
   workloads (a file-sharing service, an S3 gateway, and a Syncthing peer) into
   the `nixk3s` app grammar.
