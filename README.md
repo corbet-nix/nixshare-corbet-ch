@@ -20,6 +20,9 @@ degraded to seconds per RPC.
   become slow.
 - **Server exports** — `nixshare.server.nfs` and `nixshare.server.cifs` apply a
   caller-supplied ZFS `sharenfs` / `sharesmb` matrix through reconcile oneshots.
+- **Clone-tree sync** — `nixshare.cgpr` runs cgpr, which keeps the Git clone
+  tree of a machine identical with one peer machine (it never commits, merges
+  or pushes); the package is built from the pinned cgpr source.
 - **Cluster applications** — `nixidyModules.nixshare` defines three catalogued
   workloads (a file-sharing service, an S3 gateway, and a Syncthing peer) into
   the `nixk3s` app grammar.

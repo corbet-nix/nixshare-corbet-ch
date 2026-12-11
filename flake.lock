@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "cgpr": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796944763,
+        "narHash": "sha256-iBwuymDm8mzmXx4LOsKZ4sE5pZYWRQA69Q3F7fsJGp0=",
+        "ref": "refs/heads/main",
+        "rev": "0f04ee0de94419bc7e4863979b6965b23171828b",
+        "revCount": 2,
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-cid/cgpr.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-cid/cgpr.git"
+      }
+    },
     "flake-utils": {
       "inputs": {
         "systems": "systems"
@@ -94,6 +110,7 @@
     },
     "root": {
       "inputs": {
+        "cgpr": "cgpr",
         "nixidy": "nixidy",
         "nixk3s": "nixk3s",
         "nixpkgs": "nixpkgs"

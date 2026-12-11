@@ -27,6 +27,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.nixidy.follows = "nixidy";
     };
+
+    # The cgpr source tree (a plain source, no flake): the package of the cgpr module is built from it.
+    cgpr = {
+      url = "git+https://git.corbet.ch/corbet-cid/cgpr.git";
+      flake = false;
+    };
   };
 
   outputs =
@@ -35,6 +41,7 @@
       nixpkgs,
       nixidy,
       nixk3s,
+      cgpr,
     }:
     let
       lib = nixpkgs.lib;
@@ -58,6 +65,11 @@
       # ---------------------------------------------------------------
       nixosModules.core = ./modules/core.nix;
       nixosModules.default = self.nixosModules.core;
+
+      # cgpr: keeps the Git clone tree of this machine identical with one peer machine. One plane-neutral file for
+      # NixOS and system-manager hosts; its `package` defaults to the build of the pinned cgpr source.
+      nixosModules.cgpr = import ./modules/cgpr { cgprSrc = cgpr; };
+      systemManagerModules.cgpr = self.nixosModules.cgpr;
       nixosModules.nfs-provider = ./modules/nixos/nfs.nix;
       nixosModules.cifs-provider = ./modules/nixos/cifs.nix;
       nixosModules.fscache-provider = ./modules/nixos/fscache.nix;
@@ -118,6 +130,7 @@
         {
           nixshare-watchdog = pkgs.callPackage ./pkgs/nixshare-watchdog.nix { };
           nixshare-health = pkgs.callPackage ./pkgs/nixshare-health.nix { };
+          cgpr = pkgs.callPackage ./pkgs/cgpr { src = cgpr; };
           default = self.packages.${system}.nixshare-watchdog;
         }
       );
