@@ -115,6 +115,9 @@
       # The catalogue, exposed so a consumer can inspect or validate it without re-reading the file.
       lib.applications = (import ./lib/applications.nix { }).applications;
 
+      # The logic of a declared Syncthing mesh (one values set renders every end); lib/syncthing.nix.
+      lib.syncthing = import ./lib/syncthing.nix;
+
       packages = forAllSystems (
         system:
         let
@@ -469,6 +472,12 @@
               pkgs.runCommand "nixshare-system-manager-provider-contract" { } "touch $out"
             else
               throw "nixshare system-manager provider contract FAILED";
+
+          # The mesh logic of lib/syncthing.nix on a two-device example.
+          nixshare-syncthing-mesh = import ./checks/syncthing-mesh.nix {
+            inherit pkgs lib;
+            syncthing = self.lib.syncthing;
+          };
 
           nixshare-syncthing-contract =
             if syncthingContractOk then
