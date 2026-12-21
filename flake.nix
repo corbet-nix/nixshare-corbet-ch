@@ -482,6 +482,12 @@
             syncthing = self.lib.syncthing;
           };
 
+          # The NFS/SMB export-matrix logic of lib/share.nix on invented values.
+          nixshare-share = import ./checks/share.nix {
+            inherit pkgs lib;
+            share = self.lib.share;
+          };
+
           nixshare-syncthing-contract =
             if syncthingContractOk then
               pkgs.runCommand "nixshare-syncthing-contract" { } "touch $out"
