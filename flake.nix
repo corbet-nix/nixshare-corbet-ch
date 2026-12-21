@@ -94,6 +94,8 @@
       systemManagerModules.nfs-provider = ./modules/system-manager/nfs.nix;
       systemManagerModules.cifs-provider = ./modules/system-manager/cifs.nix;
       systemManagerModules.fscache-provider = ./modules/system-manager/fscache.nix;
+      # Single-writer rclone/SFTP folder mounts with a write-back VFS cache; system-manager only.
+      systemManagerModules.remote-folders = ./modules/system-manager/remote-folders.nix;
 
       # ---------------------------------------------------------------
       # The cluster plane: the same subject performed by a server
@@ -486,6 +488,12 @@
           nixshare-share = import ./checks/share.nix {
             inherit pkgs lib;
             share = self.lib.share;
+          };
+
+          # The rclone/SFTP remote-folders module rendering on invented values.
+          nixshare-remote-folders = import ./checks/remote-folders.nix {
+            inherit pkgs lib;
+            remoteFoldersModule = ./modules/system-manager/remote-folders.nix;
           };
 
           nixshare-syncthing-contract =
