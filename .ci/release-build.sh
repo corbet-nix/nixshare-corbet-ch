@@ -9,15 +9,16 @@ set -euo pipefail
 : "${CIDR_RELEASE_VERSION:?run by cidr release build}"
 : "${CIDR_RELEASE_PROGRAM:?run by cidr release build}"
 target=x86_64-unknown-linux-musl
-# The released program, as directory:package:binary (the package must say the release's version).
-# cidr hands one program per build (`CIDR_RELEASE_PROGRAM` is that program's name in .ci/release.toml); only it is built.
-all_programs=(gvfs-hide-mounts:gvfs-hide-mounts:gvfs-hide-mounts)
-programs=()
-for program in "${all_programs[@]}"; do
-  [ "${program%%:*}" = "$CIDR_RELEASE_PROGRAM" ] && programs+=("$program")
-done
-[ "${#programs[@]}" -eq 1 ] || { echo "CIDR_RELEASE_PROGRAM=$CIDR_RELEASE_PROGRAM names no released program" >&2; exit 1; }
+# cidr hands one program per build (`CIDR_RELEASE_PROGRAM` is that program's name in .ci/release.toml); only it is built,
+# and this release has the one program, so the guard is a direct check.
+[ "$CIDR_RELEASE_PROGRAM" = "gvfs-hide-mounts" ] || { echo "CIDR_RELEASE_PROGRAM=$CIDR_RELEASE_PROGRAM names no released program" >&2; exit 1; }
 root=$(git rev-parse --show-toplevel)
+# Resolve a relative output directory against the caller's directory now: the build below cd's into the temp dir
+# (in a subshell), and a relative path expanded after that would drop the artifact inside the temp dir instead.
+case "$CIDR_RELEASE_DIR" in
+  /*) ;;
+  *) CIDR_RELEASE_DIR="$PWD/$CIDR_RELEASE_DIR" ;;
+esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git -C "$root" archive HEAD | tar -x -C "$work"
@@ -44,31 +45,23 @@ done
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot/lib/rustlib/$host/bin/rust-lld"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C strip=symbols ${remap[*]}"
 
-for program in "${programs[@]}"; do
-  dir=${program%%:*}
-  grep -q "^version = \"$CIDR_RELEASE_VERSION\"$" "$work/$dir/Cargo.toml" \
-    || { echo "$dir/Cargo.toml does not say version $CIDR_RELEASE_VERSION" >&2; exit 1; }
-done
+grep -q "^version = \"$CIDR_RELEASE_VERSION\"$" "$work/gvfs-hide-mounts/Cargo.toml" \
+  || { echo "gvfs-hide-mounts/Cargo.toml does not say version $CIDR_RELEASE_VERSION" >&2; exit 1; }
 # The toolchain is part of what the checksum means: say which one made these files.
 rustc -vV >&2
 # The package is its own crate (no workspace at the repository root), so the build runs inside its directory.
-cd "$work/gvfs-hide-mounts"
-packages=()
-for program in "${programs[@]}"; do rest=${program#*:}; packages+=(-p "${rest%%:*}"); done
-cargo build --locked --release --target "$target" "${packages[@]}"
-for program in "${programs[@]}"; do
-  bin=${program##*:}
-  out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
-  install -m 0755 "$CARGO_TARGET_DIR/$target/release/$bin" "$out"
-  # A release binary must be static and carry no build path.
-  file -b "$out" | grep -q 'static' || { echo "$out is not statically linked: $(file -b "$out")" >&2; exit 1; }
-  if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $out" >&2; exit 1; fi
-  # It starts and ends by itself when asked for help with an empty environment (only PATH, which a program that runs git or another
-  # tool needs to find it): a status of its own (a usage text, an error, a failed git call), never 124 (still running), 126 or 127
-  # (not executable) or a signal (129 and up). A daemon given no secret file stops at once; nothing here may stay running or
-  # reach a network.
-  set +e
-  timeout 20 env -i PATH="$PATH" SECRET_FILE=/nonexistent "$out" --help </dev/null >/dev/null 2>&1; rc=$?
-  set -e
-  if [ "$rc" -eq 124 ] || [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || [ "$rc" -ge 129 ]; then echo "$out does not start as expected (status $rc)" >&2; exit 1; fi
-done
+(cd "$work/gvfs-hide-mounts" && cargo build --locked --release --target "$target")
+bin=gvfs-hide-mounts
+out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
+install -m 0755 "$CARGO_TARGET_DIR/$target/release/$bin" "$out"
+# A release binary must be static and carry no build path.
+file -b "$out" | grep -q 'static' || { echo "$out is not statically linked: $(file -b "$out")" >&2; exit 1; }
+if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $out" >&2; exit 1; fi
+# It starts and ends by itself with no arguments (only PATH, which a program that runs git or another tool needs to find it):
+# with no fstypes argument the program stops at once on its usage panic (status 101) — it has no --help flag, and an argument
+# would be taken as a filesystem type and enter the watch loop, touching /run/mount/utab.lock and never exiting, so no
+# argument is passed here. Nothing here may stay running or reach a network.
+set +e
+timeout 20 env -i PATH="$PATH" "$out" </dev/null >/dev/null 2>&1; rc=$?
+set -e
+if [ "$rc" -ne 101 ]; then echo "$out with no arguments did not stop at once with its usage panic (status $rc)" >&2; exit 1; fi
