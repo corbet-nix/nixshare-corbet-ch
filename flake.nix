@@ -118,6 +118,9 @@
       # The logic of a declared Syncthing mesh (one values set renders every end); lib/syncthing.nix.
       lib.syncthing = import ./lib/syncthing.nix;
 
+      # The NFS/SMB export-matrix renderer (values stay with the caller); lib/share.nix.
+      lib.share = import ./lib/share.nix;
+
       packages = forAllSystems (
         system:
         let
