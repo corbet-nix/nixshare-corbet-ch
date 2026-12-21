@@ -15,7 +15,17 @@ mode = "eval"
 kind = "nix"
 mode = "list"
 
+# The release of gvfs-hide-mounts is cut by cidr's release flow (.ci/release.toml; forge release only, no registry):
+# one static x86_64 Linux binary, built only when a release is dispatched.
+[checks.release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
+cache = false
+
 # Pre-existing nix checks above preserved verbatim; Crow job wiring appended below.
+
+[publish]
 
 [render]
 render_schema = 2
