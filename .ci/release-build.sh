@@ -30,7 +30,8 @@ export CARGO_INCREMENTAL=0
 
 # The locked sources are fetched first, so that every directory the build reads from exists when the path prefixes are listed below
 # (a cargo home that has never built this tree holds none of them yet, and its paths would stay in the binary).
-(cd "$work" && cargo fetch --locked --target "$target")
+# The package is its own crate (no workspace at the repository root), so the fetch runs inside its directory.
+(cd "$work/gvfs-hide-mounts" && cargo fetch --locked --target "$target")
 
 sysroot=$(rustc --print sysroot)
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -50,7 +51,8 @@ for program in "${programs[@]}"; do
 done
 # The toolchain is part of what the checksum means: say which one made these files.
 rustc -vV >&2
-cd "$work"
+# The package is its own crate (no workspace at the repository root), so the build runs inside its directory.
+cd "$work/gvfs-hide-mounts"
 packages=()
 for program in "${programs[@]}"; do rest=${program#*:}; packages+=(-p "${rest%%:*}"); done
 cargo build --locked --release --target "$target" "${packages[@]}"
