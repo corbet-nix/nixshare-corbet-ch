@@ -221,11 +221,11 @@
           # ---- layer (a): the eval-time assertion -----------------------
           goodEval =
             builtins.tryEval
-              (mkNfsServerEval { "tank/shares/example" = "rw=@192.0.2.0/24"; }).config.system.build.toplevel;
+              (mkNfsServerEval { "tank/shares/example" = "rw=@192.0.2.0/24"; }).config.system.build.toplevel.drvPath;
           badEval =
             builtins.tryEval
               (mkNfsServerEval { "tank/shares/example; rm -rf /" = "rw=@192.0.2.0/24"; })
-              .config.system.build.toplevel;
+              .config.system.build.toplevel.drvPath;
 
           # ---- layer (b): the rendered applyScript text -----------------
           # A hostile dataset name combining a `;` (command separator)
