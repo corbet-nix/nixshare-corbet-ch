@@ -479,6 +479,7 @@
               throw "nixshare system-manager provider contract FAILED";
 
           # The mesh logic of lib/syncthing.nix on a two-device example.
+          released-pins = import ./checks/pins.nix { inherit pkgs; };
           nixshare-syncthing-mesh = import ./checks/syncthing-mesh.nix {
             inherit pkgs lib;
             syncthing = self.lib.syncthing;

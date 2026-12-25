@@ -1,20 +1,17 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# cgpr (keeps identical Git clone trees on several machines in step): the released static binary of corbet-cid/cgpr,
-# fetched by version and checksum; nothing is compiled here. To move to a new release, change `version` and `hash`
-# together: the hash is the release's SHA256SUMS line for the asset, as SRI (`nix hash convert --hash-algo sha256 <hex>`).
+# cgpr (keeps identical Git clone trees on several machines in step): the released static binary of cgpr, cut from corbet-forge/cidf,
+# fetched by version and checksum; nothing is compiled here. Both are in pins.json at the repository root, which the
+# dependency bot writes; checks/pins.nix downloads and compares it.
 { lib, stdenvNoCC, fetchurl, makeWrapper, git, openssh }:
 let
   name = "cgpr";
-  version = "0.1.3";
+  pin = (builtins.fromJSON (builtins.readFile ../../pins.json)).cgpr;
 in
 stdenvNoCC.mkDerivation {
   pname = name;
-  inherit version;
+  inherit (pin) version;
 
-  src = fetchurl {
-    url = "https://git.corbet.ch/corbet-cid/cgpr/releases/download/v${version}/cgpr-v${version}-x86_64-unknown-linux-musl";
-    hash = "sha256-WRU1HjEjBpwFxp36z3d90hHYnoY13J8KkEDku8qilCM=";
-  };
+  src = fetchurl { inherit (pin) url sha256; };
 
   dontUnpack = true;
   dontBuild = true;
